@@ -7,14 +7,20 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/Karnchoudhary-99/p2p-share/internal/manifest"
 )
 
-// Store is a directory of verified pieces for one manifest.
+// Store is a directory of verified pieces for one manifest. It is safe
+// for concurrent use: the transfer engine serves and stores pieces
+// from many peer goroutines at once.
 type Store struct {
 	dir string
 	m   *manifest.Manifest
+	// mu serialises Put so two peers delivering the same piece at the
+	// same moment cannot interleave writes to one piece file.
+	mu sync.Mutex
 }
 
 // Open creates (if needed) the piece directory for m under dir.
@@ -27,6 +33,12 @@ func Open(dir string, m *manifest.Manifest) (*Store, error) {
 	}
 	return &Store{dir: dir, m: m}, nil
 }
+
+// Manifest is the manifest this store holds pieces for.
+func (s *Store) Manifest() *manifest.Manifest { return s.m }
+
+// Dir is the directory piece files live in.
+func (s *Store) Dir() string { return s.dir }
 
 func (s *Store) piecePath(index int) string {
 	return filepath.Join(s.dir, fmt.Sprintf("%06d.piece", index))
@@ -41,11 +53,60 @@ func (s *Store) Put(index int, data []byte) error {
 	if !s.m.VerifyPiece(index, data) {
 		return errors.New("piece hash mismatch")
 	}
-	tmp := s.piecePath(index) + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Write to a unique temp file, then rename: a reader never sees a
+	// half-written piece, and a crash mid-Put leaves at worst a stray
+	// temp file, never a corrupt piece under its real name.
+	f, err := os.CreateTemp(s.dir, ".put-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.piecePath(index))
+	tmp := f.Name()
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, s.piecePath(index)); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// ImportFile loads a complete local copy of the shared file into the
+// store — how a seeder starts. The file must match the manifest
+// exactly: same size, and every piece hash-verified by Put on the way
+// in, so seeding a different or corrupt file fails loudly instead of
+// serving bad pieces. Pieces already held are re-verified and kept.
+func (s *Store) ImportFile(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Size() != s.m.Size {
+		return fmt.Errorf("%s is %d bytes, manifest describes %d", path, info.Size(), s.m.Size)
+	}
+	for _, p := range s.m.Pieces {
+		buf := make([]byte, p.Length)
+		if _, err := f.ReadAt(buf, p.Offset); err != nil {
+			return fmt.Errorf("read piece %d: %w", p.Index, err)
+		}
+		if err := s.Put(p.Index, buf); err != nil {
+			return fmt.Errorf("piece %d: %w", p.Index, err)
+		}
+	}
+	return nil
 }
 
 // Get returns a stored piece, re-verifying it on the way out so silent

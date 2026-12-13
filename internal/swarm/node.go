@@ -38,6 +38,11 @@ type Node struct {
 
 	mu    sync.Mutex
 	peers map[*peer.Conn]struct{}
+
+	// acquired is signalled (non-blocking) whenever a new piece is
+	// stored, so a running Download can notice completion arriving
+	// over an inbound connection instead of its own dialled peers.
+	acquired chan struct{}
 }
 
 // New creates a Node for manifest m backed by store st, which must
@@ -58,7 +63,8 @@ func New(m *manifest.Manifest, st *store.Store) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Node{m: m, st: st, id: id, root: root, peers: make(map[*peer.Conn]struct{})}, nil
+	return &Node{m: m, st: st, id: id, root: root,
+		peers: make(map[*peer.Conn]struct{}), acquired: make(chan struct{}, 1)}, nil
 }
 
 // ID is this node's peer ID for the session.
@@ -226,6 +232,16 @@ func (n *Node) acceptPiece(from *peer.Conn, index int, data []byte) error {
 	}
 	if !had {
 		n.broadcastHave(index, from)
+		n.notifyAcquired()
 	}
 	return nil
+}
+
+// notifyAcquired wakes a running Download, if any, without blocking
+// when nobody is listening.
+func (n *Node) notifyAcquired() {
+	select {
+	case n.acquired <- struct{}{}:
+	default:
+	}
 }

@@ -241,11 +241,12 @@ func cmdGet(args []string, out io.Writer) error {
 	fs.Var(&peers, "peer", "peer address host:port (repeatable)")
 	output := fs.String("o", "", "output path (default the manifest's file name)")
 	dir := fs.String("dir", "", "piece store directory (default .p2p-share/<root>)")
+	trackerURL := fs.String("tracker", "", "tracker base URL to discover peers from, e.g. http://127.0.0.1:6969")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: p2p-share get -peer host:port [-peer ...] [-o out] [-dir pieces] <manifest.json>")
+		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url] [-o out] [-dir pieces] <manifest.json>")
 	}
 	node, err := openNode(fs.Arg(0), *dir)
 	if err != nil {
@@ -262,8 +263,20 @@ func cmdGet(args []string, out io.Writer) error {
 		}
 	}
 	if !node.Store().Complete() {
+		if *trackerURL != "" {
+			discovered, err := discoverPeers(*trackerURL, m.RootHash)
+			if err != nil {
+				if len(peers) == 0 {
+					return err
+				}
+				fmt.Fprintf(out, "tracker discovery failed (using -peer list): %v\n", err)
+			} else {
+				fmt.Fprintf(out, "tracker returned %d peer(s)\n", len(discovered))
+				peers = mergePeers(peers, discovered)
+			}
+		}
 		if len(peers) == 0 {
-			return fmt.Errorf("no -peer given and %d of %d pieces are missing",
+			return fmt.Errorf("no peers: pass -peer or -tracker (%d of %d pieces are missing)",
 				len(node.Store().Missing()), len(m.Pieces))
 		}
 		fmt.Fprintf(out, "downloading %s: %d/%d pieces held, %d peer(s)\n",
@@ -422,4 +435,38 @@ func clampInterval(seconds int) time.Duration {
 		return 5 * time.Minute
 	}
 	return d
+}
+
+// discoverPeers asks a tracker which peers serve rootHash. The
+// leecher announces query-only (no address): it is not listening,
+// so it must not be handed to other peers as dialable.
+func discoverPeers(trackerURL, rootHash string) ([]string, error) {
+	client, err := tracker.NewClient(trackerURL)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	resp, err := client.Announce(ctx, tracker.Announce{RootHash: rootHash})
+	if err != nil {
+		return nil, err
+	}
+	return resp.Peers, nil
+}
+
+// mergePeers unions explicit -peer flags with tracker-discovered
+// peers, explicit first, duplicates removed.
+func mergePeers(explicit, discovered []string) []string {
+	seen := make(map[string]bool, len(explicit)+len(discovered))
+	merged := make([]string, 0, len(explicit)+len(discovered))
+	for _, list := range [][]string{explicit, discovered} {
+		for _, peer := range list {
+			if peer == "" || seen[peer] {
+				continue
+			}
+			seen[peer] = true
+			merged = append(merged, peer)
+		}
+	}
+	return merged
 }

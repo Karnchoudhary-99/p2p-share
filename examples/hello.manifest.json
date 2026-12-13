@@ -1,0 +1,20 @@
+{
+  "name": "hello.txt",
+  "size": 125,
+  "piece_size": 64,
+  "pieces": [
+    {
+      "index": 0,
+      "offset": 0,
+      "length": 64,
+      "sha256": "90e78338662f090dbd1a30a17780f40b1a61d03af6621b8b08775e70229ab439"
+    },
+    {
+      "index": 1,
+      "offset": 64,
+      "length": 61,
+      "sha256": "c68c87224db229bdf3062e986b21d57600803862fab8074bba9945b42d8f3bab"
+    }
+  ],
+  "root_hash": "12052abc9e64431a9cd9416ab4fedfff98e56109231550240ea1c0f56ca727c5"
+}

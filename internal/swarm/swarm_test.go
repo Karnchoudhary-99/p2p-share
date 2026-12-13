@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -371,4 +372,38 @@ func TestNewRejectsMismatchedStore(t *testing.T) {
 	if _, err := New(m, st); err == nil {
 		t.Fatal("node built from mismatched manifest and store")
 	}
+}
+
+func TestStalledPeerDisconnectFreesPiecesForOtherPeer(t *testing.T) {
+	// Regression: with 4 pieces and 2 requests in flight per peer,
+	// both peers claim 2 pieces each. The honest seeder delivers its
+	// 2 and goes idle (the rest are in flight from the staller); when
+	// the staller disconnects, the seeder must be woken to request
+	// the freed pieces instead of sleeping until its silence timeout.
+	data := fixtureData(256) // 4 pieces of 64
+	m, src := fixtureManifest(t, data, 64)
+	seeder := fixtureNode(t, m, src, nil)
+	leecher := fixtureNode(t, m, src, func(int) bool { return false })
+
+	var once sync.Once
+	staller := fakePeer(t, m, func(c *peer.Conn, index int) error {
+		once.Do(func() {
+			go func() {
+				time.Sleep(500 * time.Millisecond)
+				c.Close()
+			}()
+		})
+		return nil // never answers
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := leecher.Download(ctx, []string{staller, serve(t, seeder)}, DownloadOptions{
+		MaxInFlightPerPeer: 2,
+		PeerTimeout:        time.Minute, // timeout must not be the rescue
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assembleAndCheck(t, leecher, data)
 }

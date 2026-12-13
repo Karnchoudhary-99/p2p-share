@@ -2,12 +2,19 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
+	"os/signal"
+	"path/filepath"
 
 	"github.com/Karnchoudhary-99/p2p-share/internal/manifest"
+	"github.com/Karnchoudhary-99/p2p-share/internal/store"
+	"github.com/Karnchoudhary-99/p2p-share/internal/swarm"
 )
 
 func main() {
@@ -19,7 +26,7 @@ func main() {
 
 func run(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: p2p-share <manifest|show|verify> ...")
+		return fmt.Errorf("usage: p2p-share <manifest|show|verify|seed|get> ...")
 	}
 	switch args[0] {
 	case "manifest":
@@ -28,6 +35,10 @@ func run(args []string, out io.Writer) error {
 		return cmdShow(args[1:], out)
 	case "verify":
 		return cmdVerify(args[1:], out)
+	case "seed":
+		return cmdSeed(args[1:], out)
+	case "get":
+		return cmdGet(args[1:], out)
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}
@@ -98,5 +109,127 @@ func cmdVerify(args []string, out io.Writer) error {
 		}
 	}
 	fmt.Fprintf(out, "ok: %d pieces verified, root %s\n", len(m.Pieces), m.RootHash)
+	return nil
+}
+
+// defaultStoreDir keeps pieces under .p2p-share/<root-prefix>/ so
+// re-running get resumes and seed reuses what is already verified.
+func defaultStoreDir(m *manifest.Manifest) string {
+	return filepath.Join(".p2p-share", m.RootHash[:12])
+}
+
+func openNode(manifestPath, dir string) (*swarm.Node, error) {
+	m, err := manifest.Load(manifestPath)
+	if err != nil {
+		return nil, err
+	}
+	if dir == "" {
+		dir = defaultStoreDir(m)
+	}
+	st, err := store.Open(dir, m)
+	if err != nil {
+		return nil, err
+	}
+	return swarm.New(m, st)
+}
+
+// seed [-addr host:port] [-dir pieces] <manifest.json> <file> imports
+// file into the piece store (verifying every piece against the
+// manifest) and serves it to peers until interrupted.
+func cmdSeed(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("seed", flag.ContinueOnError)
+	addr := fs.String("addr", ":6881", "listen address")
+	dir := fs.String("dir", "", "piece store directory (default .p2p-share/<root>)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 2 {
+		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-dir pieces] <manifest.json> <file>")
+	}
+	node, err := openNode(fs.Arg(0), *dir)
+	if err != nil {
+		return err
+	}
+	if err := node.Store().ImportFile(fs.Arg(1)); err != nil {
+		return err
+	}
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		return err
+	}
+	m := node.Manifest()
+	fmt.Fprintf(out, "seeding %s (%d pieces, root %s) on %s — Ctrl-C to stop\n",
+		m.Name, len(m.Pieces), m.RootHash, ln.Addr())
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	if err := node.Serve(ctx, ln); err != nil && !errors.Is(err, context.Canceled) {
+		return err
+	}
+	fmt.Fprintln(out, "stopped")
+	return nil
+}
+
+// peerList collects repeated -peer flags.
+type peerList []string
+
+func (p *peerList) String() string { return fmt.Sprint([]string(*p)) }
+func (p *peerList) Set(v string) error {
+	*p = append(*p, v)
+	return nil
+}
+
+// get -peer host:port [-peer ...] [-o out] [-dir pieces] <manifest.json>
+// downloads every missing piece rarest-first from the given peers and
+// assembles the file. Pieces already in the store are kept, so an
+// interrupted get resumes where it left off.
+func cmdGet(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("get", flag.ContinueOnError)
+	var peers peerList
+	fs.Var(&peers, "peer", "peer address host:port (repeatable)")
+	output := fs.String("o", "", "output path (default the manifest's file name)")
+	dir := fs.String("dir", "", "piece store directory (default .p2p-share/<root>)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return fmt.Errorf("usage: p2p-share get -peer host:port [-peer ...] [-o out] [-dir pieces] <manifest.json>")
+	}
+	node, err := openNode(fs.Arg(0), *dir)
+	if err != nil {
+		return err
+	}
+	m := node.Manifest()
+	dest := *output
+	if dest == "" {
+		// The manifest is untrusted input: never let its name walk
+		// out of the current directory.
+		dest = filepath.Base(m.Name)
+		if dest == "." || dest == ".." || dest == string(filepath.Separator) {
+			return fmt.Errorf("manifest name %q is not a safe output name; pass -o", m.Name)
+		}
+	}
+	if !node.Store().Complete() {
+		if len(peers) == 0 {
+			return fmt.Errorf("no -peer given and %d of %d pieces are missing",
+				len(node.Store().Missing()), len(m.Pieces))
+		}
+		fmt.Fprintf(out, "downloading %s: %d/%d pieces held, %d peer(s)\n",
+			m.Name, node.Store().Count(), len(m.Pieces), len(peers))
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		err := node.Download(ctx, peers, swarm.DownloadOptions{
+			OnProgress: func(have, total int) {
+				fmt.Fprintf(out, "\r%d/%d pieces", have, total)
+			},
+		})
+		fmt.Fprintln(out)
+		if err != nil {
+			return err
+		}
+	}
+	if err := node.Store().Assemble(dest); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "done: %s (%d bytes, root %s)\n", dest, m.Size, m.RootHash)
 	return nil
 }

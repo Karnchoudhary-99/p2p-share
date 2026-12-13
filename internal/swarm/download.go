@@ -50,6 +50,7 @@ type download struct {
 	mu       sync.Mutex
 	picker   *Picker
 	inflight map[int]*dlPeer
+	peers    map[*dlPeer]struct{}
 	done     chan struct{}
 	doneOnce sync.Once
 }
@@ -61,6 +62,12 @@ type dlPeer struct {
 	session *peer.Session
 	claimed []bool // pieces this peer says it holds (for availability)
 	mine    map[int]bool
+	// wake nudges the peer's loop to refill its request pipeline when
+	// pieces are freed elsewhere (another peer choked, dropped, or
+	// disconnected). Without it, a peer that went idle because every
+	// missing piece was in flight from a now-gone peer would sleep
+	// until its silence timeout — a download-wide stall.
+	wake chan struct{}
 }
 
 func (d *download) signalDone() { d.doneOnce.Do(func() { close(d.done) }) }
@@ -97,6 +104,7 @@ func (n *Node) Download(ctx context.Context, addrs []string, opts DownloadOption
 		opts:     opts,
 		picker:   NewPicker(len(n.m.Pieces)),
 		inflight: make(map[int]*dlPeer),
+		peers:    make(map[*dlPeer]struct{}),
 		done:     make(chan struct{}),
 	}
 
@@ -175,23 +183,56 @@ func (d *download) runPeer(ctx context.Context, addr string) error {
 		session: peer.NewSession(len(n.m.Pieces)),
 		claimed: make([]bool, len(n.m.Pieces)),
 		mine:    make(map[int]bool),
+		wake:    make(chan struct{}, 1),
 	}
+	d.mu.Lock()
+	d.peers[p] = struct{}{}
+	d.mu.Unlock()
 	defer d.releasePeer(p)
 
 	if err := c.SendBitfield(n.st.Bitfield()); err != nil {
 		return err
 	}
 
+	// Recv runs in its own goroutine so the loop can also react to
+	// wake-ups from other peers freeing in-flight pieces. The read
+	// deadline is refreshed per message received, so PeerTimeout
+	// measures the peer's silence, not our wake-ups.
+	type recvResult struct {
+		msg *peer.Message
+		err error
+	}
+	msgs := make(chan recvResult, 1)
+	peerDone := make(chan struct{})
+	defer close(peerDone)
+	go func() {
+		for {
+			_ = c.SetReadDeadline(time.Now().Add(d.opts.PeerTimeout))
+			msg, err := c.Recv()
+			select {
+			case msgs <- recvResult{msg, err}:
+			case <-peerDone:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
 	for {
-		if err := c.SetReadDeadline(time.Now().Add(d.opts.PeerTimeout)); err != nil {
-			return err
-		}
-		msg, err := c.Recv()
-		if err != nil {
-			return err
-		}
-		if err := d.handle(p, msg); err != nil {
-			return err
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-p.wake:
+			// Pieces were freed elsewhere; fall through to refill.
+		case r := <-msgs:
+			if r.err != nil {
+				return r.err
+			}
+			if err := d.handle(p, r.msg); err != nil {
+				return err
+			}
 		}
 		if n.st.Complete() {
 			d.signalDone()
@@ -202,6 +243,25 @@ func (d *download) runPeer(ctx context.Context, addr string) error {
 		}
 		if err := d.refill(p); err != nil {
 			return err
+		}
+	}
+}
+
+// notifyOthers wakes every peer except `except` to refill its request
+// pipeline. Non-blocking: a peer already awake needs no second nudge.
+func (d *download) notifyOthers(except *dlPeer) {
+	d.mu.Lock()
+	targets := make([]*dlPeer, 0, len(d.peers))
+	for p := range d.peers {
+		if p != except {
+			targets = append(targets, p)
+		}
+	}
+	d.mu.Unlock()
+	for _, p := range targets {
+		select {
+		case p.wake <- struct{}{}:
+		default:
 		}
 	}
 }
@@ -259,6 +319,7 @@ func (d *download) handle(p *dlPeer, msg *peer.Message) error {
 		}
 		clear(p.mine)
 		d.mu.Unlock()
+		d.notifyOthers(p)
 		return nil
 
 	case peer.MsgUnchoke, peer.MsgInterested, peer.MsgNotInterested:
@@ -364,6 +425,7 @@ func (d *download) refill(p *dlPeer) error {
 // and therefore higher priority — for the peers that remain.
 func (d *download) releasePeer(p *dlPeer) {
 	d.mu.Lock()
+	delete(d.peers, p)
 	for i := range p.mine {
 		if d.inflight[i] == p {
 			delete(d.inflight, i)
@@ -376,4 +438,6 @@ func (d *download) releasePeer(p *dlPeer) {
 		}
 	}
 	d.mu.Unlock()
+	// Freed pieces may be exactly what an idle peer was waiting for.
+	d.notifyOthers(p)
 }

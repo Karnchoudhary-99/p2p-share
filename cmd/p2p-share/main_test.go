@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"net"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/Karnchoudhary-99/p2p-share/internal/manifest"
 	"github.com/Karnchoudhary-99/p2p-share/internal/store"
 	"github.com/Karnchoudhary-99/p2p-share/internal/swarm"
+	"github.com/Karnchoudhary-99/p2p-share/internal/tracker"
 )
 
 func TestManifestShowVerifyFlow(t *testing.T) {
@@ -152,5 +154,154 @@ func TestHumanBytes(t *testing.T) {
 		if got := humanBytes(n); got != want {
 			t.Errorf("humanBytes(%d) = %q, want %q", n, got, want)
 		}
+	}
+}
+
+func TestGetDiscoversSeederViaTracker(t *testing.T) {
+	dir := t.TempDir()
+	data := bytes.Repeat([]byte("discover-me!"), 300)
+	src := filepath.Join(dir, "hello.txt")
+	os.WriteFile(src, data, 0o644)
+	man := filepath.Join(dir, "hello.manifest.json")
+	var out bytes.Buffer
+	if err := run([]string{"manifest", "-piece-size", "128", "-o", man, src}, &out); err != nil {
+		t.Fatal(err)
+	}
+	m, err := manifest.Load(man)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedStore, err := store.Open(filepath.Join(dir, "seed-pieces"), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seedStore.ImportFile(src); err != nil {
+		t.Fatal(err)
+	}
+	seeder, err := swarm.New(m, seedStore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = seeder.Serve(ctx, ln) }()
+
+	trackerSrv := httptest.NewServer(tracker.Handler(tracker.NewRegistry(0, 0)))
+	defer trackerSrv.Close()
+	client, err := tracker.NewClient(trackerSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Announce(context.Background(), tracker.Announce{
+		RootHash: m.RootHash, Addr: ln.Addr().String(),
+		Event: tracker.EventStarted, Complete: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// No -peer at all: the tracker is the only source of peers.
+	dest := filepath.Join(dir, "downloaded.txt")
+	out.Reset()
+	if err := run([]string{"get", "-tracker", trackerSrv.URL,
+		"-dir", filepath.Join(dir, "get-pieces"), "-o", dest, man}, &out); err != nil {
+		t.Fatalf("get via tracker: %v (output %q)", err, out.String())
+	}
+	got, err := os.ReadFile(dest)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("downloaded file differs: %v", err)
+	}
+	if !strings.Contains(out.String(), "tracker returned 1 peer(s)") {
+		t.Fatalf("get output %q", out.String())
+	}
+}
+
+func TestGetFallsBackToPeerWhenTrackerDown(t *testing.T) {
+	dir := t.TempDir()
+	data := bytes.Repeat([]byte("fallback!"), 200)
+	src := filepath.Join(dir, "hello.txt")
+	os.WriteFile(src, data, 0o644)
+	man := filepath.Join(dir, "hello.manifest.json")
+	var out bytes.Buffer
+	if err := run([]string{"manifest", "-piece-size", "128", "-o", man, src}, &out); err != nil {
+		t.Fatal(err)
+	}
+	m, err := manifest.Load(man)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedStore, err := store.Open(filepath.Join(dir, "seed-pieces"), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seedStore.ImportFile(src); err != nil {
+		t.Fatal(err)
+	}
+	seeder, err := swarm.New(m, seedStore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = seeder.Serve(ctx, ln) }()
+
+	dest := filepath.Join(dir, "downloaded.txt")
+	out.Reset()
+	// Port 1 on loopback refuses immediately: discovery fails, the
+	// explicit -peer must still carry the download.
+	if err := run([]string{"get", "-tracker", "http://127.0.0.1:1",
+		"-peer", ln.Addr().String(),
+		"-dir", filepath.Join(dir, "get-pieces"), "-o", dest, man}, &out); err != nil {
+		t.Fatalf("get with dead tracker: %v (output %q)", err, out.String())
+	}
+	got, err := os.ReadFile(dest)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("downloaded file differs: %v", err)
+	}
+	if !strings.Contains(out.String(), "tracker discovery failed") {
+		t.Fatalf("get output %q", out.String())
+	}
+}
+
+func TestMergePeersAndAnnounceAddr(t *testing.T) {
+	merged := mergePeers(
+		[]string{"127.0.0.1:1", "127.0.0.1:2"},
+		[]string{"127.0.0.1:2", "127.0.0.1:3", ""},
+	)
+	want := []string{"127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3"}
+	if len(merged) != len(want) {
+		t.Fatalf("merged = %v, want %v", merged, want)
+	}
+	for i := range want {
+		if merged[i] != want[i] {
+			t.Fatalf("merged = %v, want %v", merged, want)
+		}
+	}
+
+	wildcard := &net.TCPAddr{IP: net.IPv4zero, Port: 6881}
+	addr, err := resolveAnnounceAddr(wildcard, "")
+	if err != nil || addr != "127.0.0.1:6881" {
+		t.Fatalf("wildcard announce = %q, %v", addr, err)
+	}
+	addr, err = resolveAnnounceAddr(wildcard, "example.com:7000")
+	if err != nil || addr != "example.com:7000" {
+		t.Fatalf("override announce = %q, %v", addr, err)
+	}
+	if _, err := resolveAnnounceAddr(wildcard, "no-port"); err == nil {
+		t.Fatal("invalid -announce accepted")
+	}
+}
+
+func TestTrackerRejectsIntervalAboveTTL(t *testing.T) {
+	var out bytes.Buffer
+	if err := run([]string{"tracker", "-ttl", "10s", "-interval", "30s"}, &out); err == nil {
+		t.Fatal("tracker accepted interval >= ttl")
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/Karnchoudhary-99/p2p-share/internal/manifest"
 	"github.com/Karnchoudhary-99/p2p-share/internal/store"
 	"github.com/Karnchoudhary-99/p2p-share/internal/swarm"
+	"github.com/Karnchoudhary-99/p2p-share/internal/tracker"
 )
 
 func main() {
@@ -27,7 +28,7 @@ func main() {
 
 func run(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: p2p-share <manifest|show|verify|seed|get> ...")
+		return fmt.Errorf("usage: p2p-share <manifest|show|verify|seed|get|tracker> ...")
 	}
 	switch args[0] {
 	case "manifest":
@@ -40,6 +41,8 @@ func run(args []string, out io.Writer) error {
 		return cmdSeed(args[1:], out)
 	case "get":
 		return cmdGet(args[1:], out)
+	case "tracker":
+		return cmdTracker(args[1:], out)
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}
@@ -141,11 +144,13 @@ func cmdSeed(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("seed", flag.ContinueOnError)
 	addr := fs.String("addr", ":6881", "listen address")
 	dir := fs.String("dir", "", "piece store directory (default .p2p-share/<root>)")
+	trackerURL := fs.String("tracker", "", "tracker base URL to announce to, e.g. http://127.0.0.1:6969")
+	announce := fs.String("announce", "", "host:port peers should dial (default: listen address, loopback if wildcard)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 2 {
-		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-dir pieces] <manifest.json> <file>")
+		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-tracker url] [-announce host:port] [-dir pieces] <manifest.json> <file>")
 	}
 	node, err := openNode(fs.Arg(0), *dir)
 	if err != nil {
@@ -163,6 +168,18 @@ func cmdSeed(args []string, out io.Writer) error {
 		m.Name, len(m.Pieces), m.RootHash, ln.Addr())
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	finishAnnounce := func() {}
+	if *trackerURL != "" {
+		client, err := tracker.NewClient(*trackerURL)
+		if err != nil {
+			return err
+		}
+		announceAddr, err := resolveAnnounceAddr(ln.Addr(), *announce)
+		if err != nil {
+			return err
+		}
+		finishAnnounce = startAnnouncing(ctx, out, client, m.RootHash, announceAddr)
+	}
 	// A quiet seeder looks identical to a stuck one; report peers
 	// and transfer totals periodically while serving.
 	go func() {
@@ -180,8 +197,10 @@ func cmdSeed(args []string, out io.Writer) error {
 		}
 	}()
 	if err := node.Serve(ctx, ln); err != nil && !errors.Is(err, context.Canceled) {
+		finishAnnounce()
 		return err
 	}
+	finishAnnounce()
 	s := node.Stats()
 	fmt.Fprintf(out, "stopped: uploaded %s, downloaded %s\n",
 		humanBytes(s.Uploaded), humanBytes(s.Downloaded))
@@ -222,11 +241,12 @@ func cmdGet(args []string, out io.Writer) error {
 	fs.Var(&peers, "peer", "peer address host:port (repeatable)")
 	output := fs.String("o", "", "output path (default the manifest's file name)")
 	dir := fs.String("dir", "", "piece store directory (default .p2p-share/<root>)")
+	trackerURL := fs.String("tracker", "", "tracker base URL to discover peers from, e.g. http://127.0.0.1:6969")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: p2p-share get -peer host:port [-peer ...] [-o out] [-dir pieces] <manifest.json>")
+		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url] [-o out] [-dir pieces] <manifest.json>")
 	}
 	node, err := openNode(fs.Arg(0), *dir)
 	if err != nil {
@@ -243,8 +263,20 @@ func cmdGet(args []string, out io.Writer) error {
 		}
 	}
 	if !node.Store().Complete() {
+		if *trackerURL != "" {
+			discovered, err := discoverPeers(*trackerURL, m.RootHash)
+			if err != nil {
+				if len(peers) == 0 {
+					return err
+				}
+				fmt.Fprintf(out, "tracker discovery failed (using -peer list): %v\n", err)
+			} else {
+				fmt.Fprintf(out, "tracker returned %d peer(s)\n", len(discovered))
+				peers = mergePeers(peers, discovered)
+			}
+		}
 		if len(peers) == 0 {
-			return fmt.Errorf("no -peer given and %d of %d pieces are missing",
+			return fmt.Errorf("no peers: pass -peer or -tracker (%d of %d pieces are missing)",
 				len(node.Store().Missing()), len(m.Pieces))
 		}
 		fmt.Fprintf(out, "downloading %s: %d/%d pieces held, %d peer(s)\n",
@@ -276,4 +308,165 @@ func cmdGet(args []string, out io.Writer) error {
 	}
 	fmt.Fprintf(out, "done: %s (%d bytes, root %s)\n", dest, m.Size, m.RootHash)
 	return nil
+}
+
+// tracker [-addr host:port] runs a peer-discovery tracker until
+// interrupted. Seeders announce to it with seed -tracker <url> and
+// leechers find them with get -tracker <url>; the tracker itself
+// never sees file data.
+func cmdTracker(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("tracker", flag.ContinueOnError)
+	addr := fs.String("addr", ":6969", "listen address")
+	ttl := fs.Duration("ttl", tracker.DefaultTTL, "how long an announce stays valid")
+	interval := fs.Duration("interval", tracker.DefaultInterval, "re-announce interval told to peers")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("usage: p2p-share tracker [-addr host:port] [-ttl 90s] [-interval 30s]")
+	}
+	if *interval >= *ttl {
+		return fmt.Errorf("-interval (%s) must be below -ttl (%s) or live peers expire between announces", *interval, *ttl)
+	}
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		return err
+	}
+	srv := tracker.Server(ln.Addr().String(), tracker.NewRegistry(*ttl, *interval))
+	fmt.Fprintf(out, "tracker listening on http://%s (announce TTL %s, interval %s) — Ctrl-C to stop\n",
+		ln.Addr(), *ttl, *interval)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Serve(ln) }()
+	select {
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			return err
+		}
+		fmt.Fprintln(out, "tracker stopped")
+		return nil
+	case err := <-errCh:
+		return err
+	}
+}
+
+// resolveAnnounceAddr decides which address a seeder registers with
+// the tracker. An explicit -announce wins (NAT, another hostname);
+// otherwise the listen address is used, with a wildcard bind mapped
+// to loopback so local demos work out of the box.
+func resolveAnnounceAddr(listen net.Addr, override string) (string, error) {
+	if override != "" {
+		if err := tracker.ValidateAddr(override); err != nil {
+			return "", fmt.Errorf("-announce: %w", err)
+		}
+		return override, nil
+	}
+	tcp, ok := listen.(*net.TCPAddr)
+	if !ok {
+		return "", fmt.Errorf("cannot announce listen address %s", listen)
+	}
+	ip := tcp.IP
+	if ip == nil || ip.IsUnspecified() {
+		ip = net.ParseIP("127.0.0.1")
+	}
+	return net.JoinHostPort(ip.String(), fmt.Sprint(tcp.Port)), nil
+}
+
+// startAnnouncing registers addr with the tracker for rootHash,
+// refreshes at the tracker's interval, and sends a stopped event
+// when ctx ends. A tracker outage never stops seeding: failures are
+// reported and retried on the next tick, since direct -peer
+// connections keep working without discovery. The returned function
+// waits (briefly) for the stopped event to be sent.
+func startAnnouncing(ctx context.Context, out io.Writer, client *tracker.Client, rootHash, addr string) func() {
+	done := make(chan struct{})
+	interval := tracker.DefaultInterval
+	resp, err := client.Announce(ctx, tracker.Announce{
+		RootHash: rootHash, Addr: addr, Event: tracker.EventStarted, Complete: true,
+	})
+	if err != nil {
+		fmt.Fprintf(out, "tracker announce failed (seeding continues, will retry): %v\n", err)
+	} else {
+		interval = clampInterval(resp.IntervalSeconds)
+		fmt.Fprintf(out, "announced to tracker as %s (%d complete, %d incomplete in swarm)\n",
+			addr, resp.Complete, resp.Incomplete)
+	}
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_, _ = client.Announce(stopCtx, tracker.Announce{
+					RootHash: rootHash, Addr: addr, Event: tracker.EventStopped,
+				})
+				return
+			case <-ticker.C:
+				if _, err := client.Announce(ctx, tracker.Announce{
+					RootHash: rootHash, Addr: addr, Complete: true,
+				}); err != nil && ctx.Err() == nil {
+					fmt.Fprintf(out, "tracker re-announce failed (will retry): %v\n", err)
+				}
+			}
+		}
+	}()
+	return func() {
+		select {
+		case <-done:
+		case <-time.After(6 * time.Second):
+		}
+	}
+}
+
+// clampInterval keeps a tracker's requested re-announce interval in
+// a sane range, whatever the tracker claims.
+func clampInterval(seconds int) time.Duration {
+	d := time.Duration(seconds) * time.Second
+	if d < 5*time.Second {
+		return 5 * time.Second
+	}
+	if d > 5*time.Minute {
+		return 5 * time.Minute
+	}
+	return d
+}
+
+// discoverPeers asks a tracker which peers serve rootHash. The
+// leecher announces query-only (no address): it is not listening,
+// so it must not be handed to other peers as dialable.
+func discoverPeers(trackerURL, rootHash string) ([]string, error) {
+	client, err := tracker.NewClient(trackerURL)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	resp, err := client.Announce(ctx, tracker.Announce{RootHash: rootHash})
+	if err != nil {
+		return nil, err
+	}
+	return resp.Peers, nil
+}
+
+// mergePeers unions explicit -peer flags with tracker-discovered
+// peers, explicit first, duplicates removed.
+func mergePeers(explicit, discovered []string) []string {
+	seen := make(map[string]bool, len(explicit)+len(discovered))
+	merged := make([]string, 0, len(explicit)+len(discovered))
+	for _, list := range [][]string{explicit, discovered} {
+		for _, peer := range list {
+			if peer == "" || seen[peer] {
+				continue
+			}
+			seen[peer] = true
+			merged = append(merged, peer)
+		}
+	}
+	return merged
 }

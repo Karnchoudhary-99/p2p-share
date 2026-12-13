@@ -15,10 +15,12 @@ missing until each peer can reassemble and verify the whole file.
 - [x] Peer wire protocol: handshake, bitfield, request/piece messages
       (spec: [docs/protocol.md](docs/protocol.md))
 - [x] Seeder and leecher over TCP with rarest-first piece selection
-- [x] CLI: `manifest`/`show`/`verify`/`seed`/`get`
+- [x] CLI: `manifest`/`show`/`verify`/`seed`/`get`/`tracker`
 - [x] Tit-for-tat choking (top-4 by throughput + optimistic unchoke),
       per-peer transfer stats
-- [ ] End-to-end demo script + peer discovery (tracker or DHT)
+- [x] Peer discovery via HTTP tracker (announce/refresh/stopped,
+      expiry; spec: [docs/tracker.md](docs/tracker.md))
+- [x] End-to-end demo script (`examples/demo.sh`)
 - [ ] Request timeouts per piece, endgame mode
 - [ ] Self-review checklist + public flip
 
@@ -40,6 +42,13 @@ missing until each peer can reassemble and verify the whole file.
   optimistic peer) stay unchoked — seeders favour fast downloaders,
   leechers favour peers that upload to them. `get` and `seed` report
   transferred bytes when they finish.
+- Discovery is a small HTTP tracker ([docs/tracker.md](docs/tracker.md)):
+  seeders announce their address under the manifest root hash and
+  refresh before the TTL, leechers query and dial what they get back.
+  The tracker is untrusted — worst case it returns a useless address;
+  piece hashes still decide what is accepted — and optional: direct
+  `-peer` connections work with no tracker at all, and a tracker
+  outage never stops a seeder or a download that has explicit peers.
 - The wire protocol ([docs/protocol.md](docs/protocol.md)) pins each
   connection to one manifest root hash in the handshake, frames every
   message with a length prefix (zero length = keep-alive), caps
@@ -57,4 +66,12 @@ go run ./cmd/p2p-share verify examples/hello.manifest.json examples/hello.txt
 # Share it: seed in one terminal, download in another.
 go run ./cmd/p2p-share seed -addr 127.0.0.1:6881 examples/hello.manifest.json examples/hello.txt
 go run ./cmd/p2p-share get -peer 127.0.0.1:6881 -o hello-copy.txt examples/hello.manifest.json
+
+# Or let a tracker do discovery — no -peer needed:
+go run ./cmd/p2p-share tracker -addr 127.0.0.1:6969
+go run ./cmd/p2p-share seed -tracker http://127.0.0.1:6969 examples/hello.manifest.json examples/hello.txt
+go run ./cmd/p2p-share get -tracker http://127.0.0.1:6969 -o hello-copy.txt examples/hello.manifest.json
+
+# Full end-to-end demo (builds, seeds, downloads, verifies):
+bash examples/demo.sh
 ```

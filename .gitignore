@@ -1,0 +1,4 @@
+/p2p-share
+*.test
+*.out
+.pieces/

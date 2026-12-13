@@ -96,3 +96,74 @@ func TestBitfield(t *testing.T) {
 		t.Fatalf("MissingFrom %v", got)
 	}
 }
+
+func TestImportFileSeedsStore(t *testing.T) {
+	s, data := fixture(t)
+	src := filepath.Join(t.TempDir(), "data.bin")
+	os.WriteFile(src, data, 0o644)
+	if err := s.ImportFile(src); err != nil {
+		t.Fatal(err)
+	}
+	if !s.Complete() || s.Count() != 4 {
+		t.Fatalf("after import: count %d complete %v", s.Count(), s.Complete())
+	}
+	if s.Manifest() == nil || s.Dir() == "" {
+		t.Fatal("accessors empty")
+	}
+	// Importing again is harmless (resume / re-seed).
+	if err := s.ImportFile(src); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestImportFileRejectsWrongFile(t *testing.T) {
+	s, data := fixture(t)
+	dir := t.TempDir()
+
+	// Same size, different bytes: piece hashes must catch it.
+	wrong := bytes.Repeat([]byte("x"), len(data))
+	p := filepath.Join(dir, "wrong.bin")
+	os.WriteFile(p, wrong, 0o644)
+	if err := s.ImportFile(p); err == nil {
+		t.Fatal("imported a different file of the same size")
+	}
+	if s.Complete() {
+		t.Fatal("store complete after rejected import")
+	}
+
+	// Different size is rejected before any piece is read.
+	short := filepath.Join(dir, "short.bin")
+	os.WriteFile(short, data[:10], 0o644)
+	if err := s.ImportFile(short); err == nil {
+		t.Fatal("imported a truncated file")
+	}
+	if err := s.ImportFile(filepath.Join(dir, "missing.bin")); err == nil {
+		t.Fatal("imported a missing file")
+	}
+}
+
+func TestConcurrentPutSamePiece(t *testing.T) {
+	s, data := fixture(t)
+	// Many goroutines delivering the same piece at once (duplicate
+	// endgame deliveries) must leave one intact verified piece.
+	errs := make(chan error, 32)
+	for i := 0; i < 32; i++ {
+		go func() { errs <- s.Put(1, piece(data, 1)) }()
+	}
+	for i := 0; i < 32; i++ {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.Get(1)
+	if err != nil || !bytes.Equal(got, piece(data, 1)) {
+		t.Fatalf("piece after concurrent puts: %q %v", got, err)
+	}
+	// No temp files left behind.
+	entries, _ := os.ReadDir(s.Dir())
+	for _, e := range entries {
+		if filepath.Ext(e.Name()) != ".piece" {
+			t.Fatalf("stray file %q in store dir", e.Name())
+		}
+	}
+}

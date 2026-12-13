@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sort"
 	"sync"
 	"time"
 
@@ -152,6 +153,9 @@ func (n *Node) Stats() Stats {
 			Choked:     st.choked,
 		})
 	}
+	// Map iteration order is random; sort so callers printing
+	// stats see a stable list between snapshots.
+	sort.Slice(s.Peers, func(i, j int) bool { return s.Peers[i].Addr < s.Peers[j].Addr })
 	return s
 }
 

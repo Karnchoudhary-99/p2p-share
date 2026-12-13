@@ -98,6 +98,10 @@ func (n *Node) Download(ctx context.Context, addrs []string, opts DownloadOption
 	opts = opts.withDefaults()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// Dialled peers can request pieces from us too; the choker
+	// decides which of them we serve while downloading.
+	release := n.acquireChokeLoop()
+	defer release()
 
 	d := &download{
 		node:     n,
@@ -323,8 +327,13 @@ func (d *download) handle(p *dlPeer, msg *peer.Message) error {
 		return nil
 
 	case peer.MsgUnchoke, peer.MsgInterested, peer.MsgNotInterested:
-		_, err := p.session.Apply(msg)
-		return err
+		if _, err := p.session.Apply(msg); err != nil {
+			return err
+		}
+		if msg.Type == peer.MsgInterested || msg.Type == peer.MsgNotInterested {
+			n.setInterested(p.conn, p.session.RemoteInterested)
+		}
+		return nil
 
 	case peer.MsgPiece:
 		index, data, err := msg.PieceData()
@@ -338,6 +347,7 @@ func (d *download) handle(p *dlPeer, msg *peer.Message) error {
 			// claims, or is not speaking for this manifest.
 			return fmt.Errorf("reject piece %d from %s: %w", index, p.conn.RemoteAddr(), err)
 		}
+		n.recordDownload(p.conn, len(data))
 		d.mu.Lock()
 		delete(d.inflight, index)
 		delete(p.mine, index)

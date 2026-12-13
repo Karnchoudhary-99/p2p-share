@@ -89,6 +89,16 @@ func New(m *manifest.Manifest, st *store.Store) (*Node, error) {
 		acquired: make(chan struct{}, 1)}, nil
 }
 
+// ConfigureChoking replaces the tit-for-tat policy parameters.
+// Zero fields fall back to the defaults. Call before Serve or
+// Download; reconfiguring mid-flight is safe but only takes effect
+// from the next rechoke round.
+func (n *Node) ConfigureChoking(cfg ChokeConfig) {
+	n.mu.Lock()
+	n.choker.cfg = cfg.withDefaults()
+	n.mu.Unlock()
+}
+
 // ID is this node's peer ID for the session.
 func (n *Node) ID() peer.PeerID { return n.id }
 

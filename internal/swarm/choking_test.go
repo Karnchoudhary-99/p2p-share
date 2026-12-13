@@ -73,7 +73,7 @@ func TestChokeSlotsLimitUnchokedPeers(t *testing.T) {
 	seeder := fixtureNode(t, m, src, nil)
 	// One merit slot; with the optimistic slot, at most two of three
 	// interested peers may be unchoked at once.
-	seeder.choker.cfg.Slots = 1
+	seeder.ConfigureChoking(ChokeConfig{Slots: 1})
 	addr := serve(t, seeder)
 
 	peers := make([]*peer.Conn, 3)

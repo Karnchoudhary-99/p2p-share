@@ -16,8 +16,10 @@ missing until each peer can reassemble and verify the whole file.
       (spec: [docs/protocol.md](docs/protocol.md))
 - [x] Seeder and leecher over TCP with rarest-first piece selection
 - [x] CLI: `manifest`/`show`/`verify`/`seed`/`get`
+- [x] Tit-for-tat choking (top-4 by throughput + optimistic unchoke),
+      per-peer transfer stats
 - [ ] End-to-end demo script + peer discovery (tracker or DHT)
-- [ ] Tit-for-tat choking, request timeouts per piece, stats
+- [ ] Request timeouts per piece, endgame mode
 - [ ] Self-review checklist + public flip
 
 ## Design notes
@@ -33,6 +35,11 @@ missing until each peer can reassemble and verify the whole file.
   goes silent is dropped and its in-flight pieces are re-requested
   from the remaining peers. Pieces persist in `.p2p-share/<root>/`,
   so an interrupted `get` resumes.
+- Upload slots are tit-for-tat: interested peers are re-ranked every
+  10 s by recent throughput and only the top 4 (plus one rotating
+  optimistic peer) stay unchoked — seeders favour fast downloaders,
+  leechers favour peers that upload to them. `get` and `seed` report
+  transferred bytes when they finish.
 - The wire protocol ([docs/protocol.md](docs/protocol.md)) pins each
   connection to one manifest root hash in the handshake, frames every
   message with a length prefix (zero length = keep-alive), caps

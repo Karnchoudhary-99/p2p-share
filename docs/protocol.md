@@ -76,10 +76,16 @@ with larger pieces cannot be served until block-level requests exist.
 
 The engine (`internal/swarm`) drives connections as follows:
 
-- On connect, each side sends its bitfield and an **unchoke**. The
-  current choking policy unchokes everyone immediately and never
-  re-chokes; choke/interest state is still tracked, so a tit-for-tat
-  policy can be added later without changing the wire format.
+- On connect, each side sends its bitfield. Upload slots are
+  allocated **tit-for-tat**: every 10 seconds the interested peers
+  are ranked by recent throughput (20-second window) and only the
+  top 4 stay unchoked, plus one extra choked peer unchoked
+  optimistically for 30 seconds at a time so newcomers can prove
+  themselves. While downloading, ranking favours peers that upload
+  to us fastest; a seeder favours the fastest downloaders.
+  Announcing `interested` or a peer disconnecting re-ranks
+  immediately, so in a swarm of five or fewer nobody waits for the
+  tick. Requests from a choked peer are ignored.
 - A downloader requests **rarest-first**: among the pieces it misses,
   it asks for the one fewest connected peers claim (ties broken at
   random), so scarce pieces spread before their holders disappear.

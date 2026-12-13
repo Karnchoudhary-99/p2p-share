@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sort"
 	"sync"
 	"time"
 
@@ -25,11 +26,12 @@ const HandshakeTimeout = 10 * time.Second
 // (Download); every piece it acquires, by either route, is announced
 // with a have to all other connected peers.
 //
-// Choking policy is deliberately simple for now: every peer is
-// unchoked as soon as it connects and stays unchoked. Tit-for-tat
-// choking only matters once peers both upload and download at scale;
-// the session state already tracks choke/interest, so the policy can
-// tighten later without a protocol change.
+// Upload slots are allocated tit-for-tat: every RechokeInterval the
+// interested peers are ranked by recent throughput and only the top
+// few (plus one rotating optimistic peer) stay unchoked. Requests
+// from choked peers are ignored, per the wire protocol. In a swarm
+// smaller than the slot count this changes nothing — everyone
+// interested is unchoked as soon as they ask.
 type Node struct {
 	m    *manifest.Manifest
 	st   *store.Store
@@ -37,12 +39,31 @@ type Node struct {
 	root [peer.RootHashLength]byte
 
 	mu    sync.Mutex
-	peers map[*peer.Conn]struct{}
+	peers map[*peer.Conn]*connState
+	// Lifetime transfer totals, kept after peers disconnect so a
+	// finished download can still report what it cost.
+	totalUp   int64
+	totalDown int64
+
+	choker *choker
+	// chokeRefs counts the Serve/Download/HandleConn calls keeping
+	// the rechoke loop alive; chokeStop stops it at zero.
+	chokeRefs int
+	chokeStop chan struct{}
 
 	// acquired is signalled (non-blocking) whenever a new piece is
 	// stored, so a running Download can notice completion arriving
 	// over an inbound connection instead of its own dialled peers.
 	acquired chan struct{}
+}
+
+// connState is the Node's view of one live connection for choking
+// and accounting. Connections start choked and not interested, as
+// the protocol specifies; the choker lifts the choke.
+type connState struct {
+	interested bool
+	choked     bool
+	transfer   peerTransfer
 }
 
 // New creates a Node for manifest m backed by store st, which must
@@ -64,7 +85,19 @@ func New(m *manifest.Manifest, st *store.Store) (*Node, error) {
 		return nil, err
 	}
 	return &Node{m: m, st: st, id: id, root: root,
-		peers: make(map[*peer.Conn]struct{}), acquired: make(chan struct{}, 1)}, nil
+		peers:    make(map[*peer.Conn]*connState),
+		choker:   newChoker(ChokeConfig{}),
+		acquired: make(chan struct{}, 1)}, nil
+}
+
+// ConfigureChoking replaces the tit-for-tat policy parameters.
+// Zero fields fall back to the defaults. Call before Serve or
+// Download; reconfiguring mid-flight is safe but only takes effect
+// from the next rechoke round.
+func (n *Node) ConfigureChoking(cfg ChokeConfig) {
+	n.mu.Lock()
+	n.choker.cfg = cfg.withDefaults()
+	n.mu.Unlock()
 }
 
 // ID is this node's peer ID for the session.
@@ -83,9 +116,52 @@ func (n *Node) PeerCount() int {
 	return len(n.peers)
 }
 
+// PeerStats is one live connection's transfer accounting.
+type PeerStats struct {
+	Addr       string
+	Uploaded   int64   // piece bytes sent to this peer
+	Downloaded int64   // piece bytes received from this peer
+	UpRate     float64 // recent bytes/sec, choker's rate window
+	DownRate   float64
+	Interested bool // peer wants pieces we hold
+	Choked     bool // we are not serving this peer right now
+}
+
+// Stats is a point-in-time snapshot of the node's transfers.
+// Uploaded/Downloaded are lifetime totals across every connection
+// the node has had; Peers breaks down the connections live now.
+type Stats struct {
+	Uploaded   int64
+	Downloaded int64
+	Peers      []PeerStats
+}
+
+// Stats snapshots transfer totals and per-peer state.
+func (n *Node) Stats() Stats {
+	now := time.Now()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	s := Stats{Uploaded: n.totalUp, Downloaded: n.totalDown}
+	for c, st := range n.peers {
+		s.Peers = append(s.Peers, PeerStats{
+			Addr:       c.RemoteAddr().String(),
+			Uploaded:   st.transfer.up.total,
+			Downloaded: st.transfer.down.total,
+			UpRate:     st.transfer.up.rate(now, n.choker.cfg.RateWindow),
+			DownRate:   st.transfer.down.rate(now, n.choker.cfg.RateWindow),
+			Interested: st.interested,
+			Choked:     st.choked,
+		})
+	}
+	// Map iteration order is random; sort so callers printing
+	// stats see a stable list between snapshots.
+	sort.Slice(s.Peers, func(i, j int) bool { return s.Peers[i].Addr < s.Peers[j].Addr })
+	return s
+}
+
 func (n *Node) register(c *peer.Conn) {
 	n.mu.Lock()
-	n.peers[c] = struct{}{}
+	n.peers[c] = &connState{choked: true}
 	n.mu.Unlock()
 }
 
@@ -93,6 +169,124 @@ func (n *Node) unregister(c *peer.Conn) {
 	n.mu.Lock()
 	delete(n.peers, c)
 	n.mu.Unlock()
+	// A departed peer may have held a merit or optimistic slot;
+	// re-rank now so the slot is not idle until the next tick.
+	n.rechoke(time.Now())
+}
+
+// setInterested records a peer's announced interest. A peer becoming
+// interested triggers an immediate rechoke, so in a small swarm it
+// is unchoked at once instead of waiting for the next tick.
+func (n *Node) setInterested(c *peer.Conn, interested bool) {
+	n.mu.Lock()
+	st, ok := n.peers[c]
+	changed := ok && st.interested != interested
+	if ok {
+		st.interested = interested
+	}
+	n.mu.Unlock()
+	if changed && interested {
+		n.rechoke(time.Now())
+	}
+}
+
+// recordUpload / recordDownload account piece bytes against a
+// connection and the node's lifetime totals.
+func (n *Node) recordUpload(c *peer.Conn, bytes int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.totalUp += int64(bytes)
+	if st, ok := n.peers[c]; ok {
+		st.transfer.up.add(time.Now(), int64(bytes))
+	}
+}
+
+func (n *Node) recordDownload(c *peer.Conn, bytes int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.totalDown += int64(bytes)
+	if st, ok := n.peers[c]; ok {
+		st.transfer.down.add(time.Now(), int64(bytes))
+	}
+}
+
+// rechoke re-ranks interested peers and sends choke/unchoke for
+// every connection whose state changes. Ranking rate is download
+// throughput while we still need pieces (tit-for-tat), upload
+// throughput once we are a seeder. Sends happen outside the mutex: a
+// stuck peer must not block bookkeeping for the rest.
+func (n *Node) rechoke(now time.Time) {
+	n.mu.Lock()
+	seeding := n.st.Complete()
+	cands := make([]chokeCandidate, 0, len(n.peers))
+	for c, st := range n.peers {
+		rate := st.transfer.down.rate(now, n.choker.cfg.RateWindow)
+		if seeding {
+			rate = st.transfer.up.rate(now, n.choker.cfg.RateWindow)
+		}
+		cands = append(cands, chokeCandidate{
+			conn: c, interested: st.interested,
+			unchoked: !st.choked, rate: rate,
+		})
+	}
+	unchoke := n.choker.decide(now, cands)
+	type transition struct {
+		c       *peer.Conn
+		unchoke bool
+	}
+	var sends []transition
+	for c, st := range n.peers {
+		want := unchoke[c]
+		if want == !st.choked {
+			continue
+		}
+		st.choked = !want
+		sends = append(sends, transition{c, want})
+	}
+	n.mu.Unlock()
+	for _, s := range sends {
+		if s.unchoke {
+			_ = s.c.SendUnchoke()
+		} else {
+			_ = s.c.SendChoke()
+		}
+	}
+}
+
+// acquireChokeLoop keeps the periodic rechoke loop running while any
+// of Serve, Download or HandleConn is active, and returns the
+// release func. Event-driven rechokes (interest, disconnect) cover
+// small swarms; the loop exists to re-rank rates and rotate the
+// optimistic slot in larger ones.
+func (n *Node) acquireChokeLoop() (release func()) {
+	n.mu.Lock()
+	n.chokeRefs++
+	if n.chokeRefs == 1 {
+		stop := make(chan struct{})
+		n.chokeStop = stop
+		go func() {
+			ticker := time.NewTicker(n.choker.cfg.RechokeInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case now := <-ticker.C:
+					n.rechoke(now)
+				}
+			}
+		}()
+	}
+	n.mu.Unlock()
+	return func() {
+		n.mu.Lock()
+		n.chokeRefs--
+		if n.chokeRefs == 0 && n.chokeStop != nil {
+			close(n.chokeStop)
+			n.chokeStop = nil
+		}
+		n.mu.Unlock()
+	}
 }
 
 // broadcastHave tells every connected peer except `except` (the peer
@@ -133,10 +327,12 @@ func (n *Node) Serve(ctx context.Context, ln net.Listener) error {
 }
 
 // HandleConn runs one inbound peer connection to completion: handshake,
-// bitfield, unchoke, then a receive loop serving piece requests and
-// accepting pieces the peer sends us. It returns when the peer
-// disconnects, violates the protocol, or ctx is cancelled (which
-// closes the connection). The connection is always closed on return.
+// bitfield, then a receive loop serving piece requests and accepting
+// pieces the peer sends us. The peer starts choked; the tit-for-tat
+// choker unchokes it once it announces interest and earns a slot. It
+// returns when the peer disconnects, violates the protocol, or ctx
+// is cancelled (which closes the connection). The connection is
+// always closed on return.
 func (n *Node) HandleConn(ctx context.Context, raw net.Conn) error {
 	c, err := peer.ExchangeHandshake(raw, n.root, n.id, HandshakeTimeout)
 	if err != nil {
@@ -148,13 +344,12 @@ func (n *Node) HandleConn(ctx context.Context, raw net.Conn) error {
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	defer stop()
 
+	release := n.acquireChokeLoop()
+	defer release()
 	n.register(c)
 	defer n.unregister(c)
 
 	if err := c.SendBitfield(n.st.Bitfield()); err != nil {
-		return err
-	}
-	if err := c.SendUnchoke(); err != nil {
 		return err
 	}
 
@@ -172,6 +367,9 @@ func (n *Node) HandleConn(ctx context.Context, raw net.Conn) error {
 			peer.MsgInterested, peer.MsgNotInterested:
 			if _, err := session.Apply(msg); err != nil {
 				return err
+			}
+			if msg.Type == peer.MsgInterested || msg.Type == peer.MsgNotInterested {
+				n.setInterested(c, session.RemoteInterested)
 			}
 		case peer.MsgRequest:
 			index, err := msg.Index()
@@ -208,8 +406,17 @@ func (n *Node) HandleConn(ctx context.Context, raw net.Conn) error {
 // disconnecting over (the requester's view of our bitfield may be
 // stale); the request is simply not answered, and the requester's
 // peer timeout eventually frees it to ask someone else. A stored
-// piece that fails re-verification is never served.
+// piece that fails re-verification is never served. Requests from a
+// peer we are choking are likewise ignored: the choke message
+// already told it not to ask, and answering would defeat tit-for-tat.
 func (n *Node) servePiece(c *peer.Conn, index int) error {
+	n.mu.Lock()
+	st, known := n.peers[c]
+	choked := known && st.choked
+	n.mu.Unlock()
+	if choked {
+		return nil
+	}
 	if index < 0 || index >= len(n.m.Pieces) || !n.st.Has(index) {
 		return nil
 	}
@@ -217,7 +424,11 @@ func (n *Node) servePiece(c *peer.Conn, index int) error {
 	if err != nil {
 		return nil // corrupt on disk: behave as if not held
 	}
-	return c.SendPiece(index, data)
+	if err := c.SendPiece(index, data); err != nil {
+		return err
+	}
+	n.recordUpload(c, len(data))
+	return nil
 }
 
 // acceptPiece stores a piece a peer sent us, solicited or not. The
@@ -230,6 +441,7 @@ func (n *Node) acceptPiece(from *peer.Conn, index int, data []byte) error {
 	if err := n.st.Put(index, data); err != nil {
 		return fmt.Errorf("reject piece %d from %s: %w", index, from.RemoteAddr(), err)
 	}
+	n.recordDownload(from, len(data))
 	if !had {
 		n.broadcastHave(index, from)
 		n.notifyAcquired()

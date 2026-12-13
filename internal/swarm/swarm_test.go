@@ -314,7 +314,8 @@ func TestSeederServesOnlyHeldPieces(t *testing.T) {
 	}
 	defer c.Close()
 
-	// Bitfield first (only piece 1), then unchoke.
+	// Bitfield first (only piece 1). The connection starts choked;
+	// announcing interest earns an unchoke in a swarm this small.
 	msg, err := c.Recv()
 	if err != nil || msg.Type != peer.MsgBitfield {
 		t.Fatalf("first message = %v %v, want bitfield", msg, err)
@@ -322,6 +323,9 @@ func TestSeederServesOnlyHeldPieces(t *testing.T) {
 	bf, err := msg.Bitfield(len(m.Pieces))
 	if err != nil || !store.HasBit(bf, 1) || store.HasBit(bf, 0) {
 		t.Fatalf("bitfield %08b err %v", bf, err)
+	}
+	if err := c.SendInterested(); err != nil {
+		t.Fatal(err)
 	}
 	msg, err = c.Recv()
 	if err != nil || msg.Type != peer.MsgUnchoke {

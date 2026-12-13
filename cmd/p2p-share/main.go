@@ -16,6 +16,7 @@ import (
 	"github.com/Karnchoudhary-99/p2p-share/internal/manifest"
 	"github.com/Karnchoudhary-99/p2p-share/internal/store"
 	"github.com/Karnchoudhary-99/p2p-share/internal/swarm"
+	"github.com/Karnchoudhary-99/p2p-share/internal/tracker"
 )
 
 func main() {
@@ -27,7 +28,7 @@ func main() {
 
 func run(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: p2p-share <manifest|show|verify|seed|get> ...")
+		return fmt.Errorf("usage: p2p-share <manifest|show|verify|seed|get|tracker> ...")
 	}
 	switch args[0] {
 	case "manifest":
@@ -40,6 +41,8 @@ func run(args []string, out io.Writer) error {
 		return cmdSeed(args[1:], out)
 	case "get":
 		return cmdGet(args[1:], out)
+	case "tracker":
+		return cmdTracker(args[1:], out)
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}
@@ -276,4 +279,47 @@ func cmdGet(args []string, out io.Writer) error {
 	}
 	fmt.Fprintf(out, "done: %s (%d bytes, root %s)\n", dest, m.Size, m.RootHash)
 	return nil
+}
+
+// tracker [-addr host:port] runs a peer-discovery tracker until
+// interrupted. Seeders announce to it with seed -tracker <url> and
+// leechers find them with get -tracker <url>; the tracker itself
+// never sees file data.
+func cmdTracker(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("tracker", flag.ContinueOnError)
+	addr := fs.String("addr", ":6969", "listen address")
+	ttl := fs.Duration("ttl", tracker.DefaultTTL, "how long an announce stays valid")
+	interval := fs.Duration("interval", tracker.DefaultInterval, "re-announce interval told to peers")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("usage: p2p-share tracker [-addr host:port] [-ttl 90s] [-interval 30s]")
+	}
+	if *interval >= *ttl {
+		return fmt.Errorf("-interval (%s) must be below -ttl (%s) or live peers expire between announces", *interval, *ttl)
+	}
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		return err
+	}
+	srv := tracker.Server(ln.Addr().String(), tracker.NewRegistry(*ttl, *interval))
+	fmt.Fprintf(out, "tracker listening on http://%s (announce TTL %s, interval %s) — Ctrl-C to stop\n",
+		ln.Addr(), *ttl, *interval)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Serve(ln) }()
+	select {
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			return err
+		}
+		fmt.Fprintln(out, "tracker stopped")
+		return nil
+	case err := <-errCh:
+		return err
+	}
 }

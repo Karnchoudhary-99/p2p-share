@@ -163,6 +163,22 @@ func cmdSeed(args []string, out io.Writer) error {
 		m.Name, len(m.Pieces), m.RootHash, ln.Addr())
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	// A quiet seeder looks identical to a stuck one; report peers
+	// and transfer totals periodically while serving.
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				s := node.Stats()
+				fmt.Fprintf(out, "peers %d, uploaded %s, downloaded %s\n",
+					len(s.Peers), humanBytes(s.Uploaded), humanBytes(s.Downloaded))
+			}
+		}
+	}()
 	if err := node.Serve(ctx, ln); err != nil && !errors.Is(err, context.Canceled) {
 		return err
 	}

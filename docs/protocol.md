@@ -71,3 +71,28 @@ with larger pieces cannot be served until block-level requests exist.
   malicious piece is discarded, never written to the output file.
 - `cancel` withdraws a request; the piece may still arrive if it was
   already in flight, and is then handled like any other piece.
+
+## Transfer behaviour
+
+The engine (`internal/swarm`) drives connections as follows:
+
+- On connect, each side sends its bitfield and an **unchoke**. The
+  current choking policy unchokes everyone immediately and never
+  re-chokes; choke/interest state is still tracked, so a tit-for-tat
+  policy can be added later without changing the wire format.
+- A downloader requests **rarest-first**: among the pieces it misses,
+  it asks for the one fewest connected peers claim (ties broken at
+  random), so scarce pieces spread before their holders disappear.
+  At most 4 requests per peer are outstanding, and a piece is
+  requested from only one peer at a time.
+- Every stored piece is announced to all other connected peers with
+  `have`, and a downloader serves requests for pieces it already
+  holds — leechers upload too.
+- A `piece` that fails hash verification is never stored and its
+  sender is disconnected; its in-flight pieces return to the pool.
+  The same happens to a peer that disconnects or stays silent for
+  two minutes, and a `choke` frees that peer's pending requests
+  immediately.
+- Requesting a piece the receiver does not hold (stale bitfield) is
+  ignored rather than punished; the requester's silence timeout
+  eventually frees it to ask elsewhere.

@@ -105,6 +105,46 @@ func (n *Node) PeerCount() int {
 	return len(n.peers)
 }
 
+// PeerStats is one live connection's transfer accounting.
+type PeerStats struct {
+	Addr       string
+	Uploaded   int64   // piece bytes sent to this peer
+	Downloaded int64   // piece bytes received from this peer
+	UpRate     float64 // recent bytes/sec, choker's rate window
+	DownRate   float64
+	Interested bool // peer wants pieces we hold
+	Choked     bool // we are not serving this peer right now
+}
+
+// Stats is a point-in-time snapshot of the node's transfers.
+// Uploaded/Downloaded are lifetime totals across every connection
+// the node has had; Peers breaks down the connections live now.
+type Stats struct {
+	Uploaded   int64
+	Downloaded int64
+	Peers      []PeerStats
+}
+
+// Stats snapshots transfer totals and per-peer state.
+func (n *Node) Stats() Stats {
+	now := time.Now()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	s := Stats{Uploaded: n.totalUp, Downloaded: n.totalDown}
+	for c, st := range n.peers {
+		s.Peers = append(s.Peers, PeerStats{
+			Addr:       c.RemoteAddr().String(),
+			Uploaded:   st.transfer.up.total,
+			Downloaded: st.transfer.down.total,
+			UpRate:     st.transfer.up.rate(now, n.choker.cfg.RateWindow),
+			DownRate:   st.transfer.down.rate(now, n.choker.cfg.RateWindow),
+			Interested: st.interested,
+			Choked:     st.choked,
+		})
+	}
+	return s
+}
+
 func (n *Node) register(c *peer.Conn) {
 	n.mu.Lock()
 	n.peers[c] = &connState{choked: true}

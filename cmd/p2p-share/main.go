@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"time"
 
 	"github.com/Karnchoudhary-99/p2p-share/internal/manifest"
 	"github.com/Karnchoudhary-99/p2p-share/internal/store"
@@ -165,8 +166,25 @@ func cmdSeed(args []string, out io.Writer) error {
 	if err := node.Serve(ctx, ln); err != nil && !errors.Is(err, context.Canceled) {
 		return err
 	}
-	fmt.Fprintln(out, "stopped")
+	s := node.Stats()
+	fmt.Fprintf(out, "stopped: uploaded %s, downloaded %s\n",
+		humanBytes(s.Uploaded), humanBytes(s.Downloaded))
 	return nil
+}
+
+// humanBytes renders a byte count for terminal output: exact below
+// 1 KiB, one decimal above.
+func humanBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for v := n / unit; v >= unit; v /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
 // peerList collects repeated -peer flags.
@@ -217,6 +235,7 @@ func cmdGet(args []string, out io.Writer) error {
 			m.Name, node.Store().Count(), len(m.Pieces), len(peers))
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer stop()
+		start := time.Now()
 		err := node.Download(ctx, peers, swarm.DownloadOptions{
 			OnProgress: func(have, total int) {
 				fmt.Fprintf(out, "\r%d/%d pieces", have, total)
@@ -226,6 +245,15 @@ func cmdGet(args []string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
+		s := node.Stats()
+		elapsed := time.Since(start)
+		rate := float64(0)
+		if elapsed > 0 {
+			rate = float64(s.Downloaded) / elapsed.Seconds()
+		}
+		fmt.Fprintf(out, "transferred: downloaded %s, uploaded %s in %s (avg %s/s down)\n",
+			humanBytes(s.Downloaded), humanBytes(s.Uploaded),
+			elapsed.Round(time.Millisecond), humanBytes(int64(rate)))
 	}
 	if err := node.Store().Assemble(dest); err != nil {
 		return err

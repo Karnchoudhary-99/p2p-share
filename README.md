@@ -10,11 +10,11 @@ missing until each peer can reassemble and verify the whole file.
 ## Roadmap
 
 - [x] Project scaffold (Go module, README roadmap, license, gitignore, CI)
-- [ ] Piece manifest: chunking, per-piece SHA-256, root hash, JSON save/load
-- [ ] Piece store: verified put/get, bitfield of held pieces
+- [x] Piece manifest: chunking, per-piece SHA-256, root hash, JSON save/load
+- [x] Piece store: verified put/get, bitfield of held pieces
 - [ ] Peer wire protocol: handshake, bitfield, request/piece messages
 - [ ] Seeder and leecher over TCP with rarest-first piece selection
-- [ ] CLI: `manifest`, `seed`, `get` subcommands
+- [ ] CLI: `manifest`/`show`/`verify` done; `seed` and `get` next
 - [ ] End-to-end demo: two peers on localhost exchanging a file
 - [ ] Self-review checklist + public flip
 
@@ -24,3 +24,11 @@ missing until each peer can reassemble and verify the whole file.
   hashes inside it make every transfer self-verifying, so a corrupt or
   malicious piece is detected and discarded, never written to the output.
 - Piece size defaults to 256 KiB; the last piece may be short.
+
+## Try it
+
+```sh
+go run ./cmd/p2p-share manifest -piece-size 64 -o examples/hello.manifest.json examples/hello.txt
+go run ./cmd/p2p-share show examples/hello.manifest.json
+go run ./cmd/p2p-share verify examples/hello.manifest.json examples/hello.txt
+```

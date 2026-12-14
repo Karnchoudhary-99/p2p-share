@@ -23,6 +23,8 @@ missing until each peer can reassemble and verify the whole file.
 - [x] End-to-end demo script (`examples/demo.sh`)
 - [x] Request timeouts per piece, endgame mode
       (spec: [docs/download.md](docs/download.md))
+- [x] Multi-file manifests: share a whole directory tree as one
+      swarm (spec: [docs/multi-file.md](docs/multi-file.md))
 - [ ] Self-review checklist + public flip
 
 ## Design notes
@@ -30,6 +32,12 @@ missing until each peer can reassemble and verify the whole file.
 - A manifest is the only thing a leecher must obtain out of band; piece
   hashes inside it make every transfer self-verifying, so a corrupt or
   malicious piece is detected and discarded, never written to the output.
+- A directory shares as one swarm ([docs/multi-file.md](docs/multi-file.md)):
+  the manifest lists every file, pieces are cut from the concatenated
+  stream (a piece may span two files), and the root hash binds the
+  file table, so renaming a file is a different swarm. File paths in
+  a manifest must be safe relative paths — a crafted manifest cannot
+  write outside the download directory.
 - Piece size defaults to 256 KiB; the last piece may be short.
 - Downloads are rarest-first across all connected peers (at most 4
   requests in flight per peer, a piece requested from one peer at a
@@ -79,6 +87,11 @@ go run ./cmd/p2p-share get -peer 127.0.0.1:6881 -o hello-copy.txt examples/hello
 go run ./cmd/p2p-share tracker -addr 127.0.0.1:6969
 go run ./cmd/p2p-share seed -tracker http://127.0.0.1:6969 examples/hello.manifest.json examples/hello.txt
 go run ./cmd/p2p-share get -tracker http://127.0.0.1:6969 -o hello-copy.txt examples/hello.manifest.json
+
+# Share a whole directory tree the same way:
+go run ./cmd/p2p-share manifest -o album.manifest.json ./album
+go run ./cmd/p2p-share seed -addr 127.0.0.1:6881 album.manifest.json ./album
+go run ./cmd/p2p-share get -peer 127.0.0.1:6881 -o ./album-copy album.manifest.json
 
 # Full end-to-end demo (builds, seeds, downloads, verifies):
 bash examples/demo.sh

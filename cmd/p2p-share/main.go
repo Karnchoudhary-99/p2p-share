@@ -412,13 +412,15 @@ func cmdGet(args []string, out io.Writer) error {
 	output := fs.String("o", "", "output path (default the manifest's file name)")
 	dir := fs.String("dir", "", "piece store directory (default .p2p-share/<root>)")
 	trackerURL := fs.String("tracker", "", "tracker base URL to discover peers from, e.g. http://127.0.0.1:6969")
+	var dhtBoot repeatFlag
+	fs.Var(&dhtBoot, "dht", "DHT bootstrap node host:port to discover peers through (repeatable)")
 	requestTimeout := fs.Duration("request-timeout", 30*time.Second, "free a piece for another peer after this long unanswered")
 	noEndgame := fs.Bool("no-endgame", false, "do not duplicate-request the last pieces (saves duplicate traffic)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url] [-only path ...] [-o out] [-dir pieces] <manifest.json|magnet-link>")
+		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url] [-dht host:port ...] [-only path ...] [-o out] [-dir pieces] <manifest.json|magnet-link>")
 	}
 	// Trackers to try for discovery: the flag first, then any hints
 	// embedded in a magnet link.
@@ -435,7 +437,7 @@ func cmdGet(args []string, out io.Writer) error {
 		}
 		peers = mergePeers(peers, link.Peers)
 		trackers = mergePeers(trackers, link.Trackers)
-		m, discovered, err := resolveMagnetManifest(out, link, peers, trackers, *dir)
+		m, discovered, err := resolveMagnetManifest(out, link, peers, trackers, dhtBoot, *dir)
 		if err != nil {
 			return err
 		}
@@ -495,9 +497,21 @@ func cmdGet(args []string, out io.Writer) error {
 			peers = mergePeers(peers, discovered)
 		}
 	}
+	if !held && !peersDiscovered && len(dhtBoot) > 0 {
+		discovered, err := discoverFromDHT(dhtBoot, m.RootHash)
+		if err != nil {
+			if len(peers) == 0 {
+				return err
+			}
+			fmt.Fprintf(out, "dht discovery failed (using -peer list): %v\n", err)
+		} else {
+			fmt.Fprintf(out, "dht returned %d peer(s)\n", len(discovered))
+			peers = mergePeers(peers, discovered)
+		}
+	}
 	if !held {
 		if len(peers) == 0 {
-			return fmt.Errorf("no peers: pass -peer or -tracker (%d pieces are missing)",
+			return fmt.Errorf("no peers: pass -peer, -tracker or -dht (%d pieces are missing)",
 				len(node.Store().MissingPieces(wantedOrAll(wanted, len(m.Pieces)))))
 		}
 		fmt.Fprintf(out, "downloading %s: %d pieces missing, %d peer(s)\n",
@@ -686,7 +700,7 @@ func clampInterval(seconds int) time.Duration {
 // is verified against the link's root hash inside FetchManifest, so
 // no peer can substitute different content. It also returns any
 // tracker-discovered peers so the download can reuse them.
-func resolveMagnetManifest(out io.Writer, link *magnet.Link, peers, trackers []string, dir string) (*manifest.Manifest, []string, error) {
+func resolveMagnetManifest(out io.Writer, link *magnet.Link, peers, trackers, dhtBoot []string, dir string) (*manifest.Manifest, []string, error) {
 	storeDir := dir
 	if storeDir == "" {
 		storeDir = filepath.Join(".p2p-share", link.RootHash[:12])
@@ -706,8 +720,17 @@ func resolveMagnetManifest(out io.Writer, link *magnet.Link, peers, trackers []s
 		fmt.Fprintf(out, "tracker returned %d peer(s)\n", len(discovered))
 		peers = discovered
 	}
+	if len(peers) == 0 && len(dhtBoot) > 0 {
+		var err error
+		discovered, err = discoverFromDHT(dhtBoot, link.RootHash)
+		if err != nil {
+			return nil, nil, err
+		}
+		fmt.Fprintf(out, "dht returned %d peer(s)\n", len(discovered))
+		peers = discovered
+	}
 	if len(peers) == 0 {
-		return nil, nil, fmt.Errorf("magnet link has no peers or trackers and no manifest is cached; pass -peer or -tracker")
+		return nil, nil, fmt.Errorf("magnet link has no peers or trackers and no manifest is cached; pass -peer, -tracker or -dht")
 	}
 	fmt.Fprintf(out, "fetching manifest for root %s from %d peer(s)\n", link.RootHash, len(peers))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -723,6 +746,28 @@ func resolveMagnetManifest(out io.Writer, link *magnet.Link, peers, trackers []s
 		_ = m.Save(cachePath)
 	}
 	return m, discovered, nil
+}
+
+// discoverFromDHT joins the DHT through the bootstrap nodes with
+// a short-lived node and looks up who announced rootHash. The
+// addresses come back untrusted, like a tracker's: piece hashes
+// still decide what is accepted.
+func discoverFromDHT(bootstraps []string, rootHash string) ([]string, error) {
+	root, err := dht.ParseID(rootHash)
+	if err != nil {
+		return nil, err
+	}
+	node, err := dht.Listen(":0")
+	if err != nil {
+		return nil, err
+	}
+	defer node.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := node.Bootstrap(ctx, bootstraps); err != nil {
+		return nil, err
+	}
+	return node.LookupPeers(ctx, root)
 }
 
 // discoverFromTrackers tries each tracker in order until one

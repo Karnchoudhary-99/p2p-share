@@ -11,8 +11,10 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"time"
 
+	"github.com/Karnchoudhary-99/p2p-share/internal/dht"
 	"github.com/Karnchoudhary-99/p2p-share/internal/magnet"
 	"github.com/Karnchoudhary-99/p2p-share/internal/manifest"
 	"github.com/Karnchoudhary-99/p2p-share/internal/store"
@@ -29,7 +31,7 @@ func main() {
 
 func run(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: p2p-share <manifest|show|verify|seed|get|tracker|magnet> ...")
+		return fmt.Errorf("usage: p2p-share <manifest|show|verify|seed|get|tracker|magnet|dht> ...")
 	}
 	switch args[0] {
 	case "manifest":
@@ -46,6 +48,8 @@ func run(args []string, out io.Writer) error {
 		return cmdTracker(args[1:], out)
 	case "magnet":
 		return cmdMagnet(args[1:], out)
+	case "dht":
+		return cmdDHT(args[1:], out)
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}
@@ -197,11 +201,14 @@ func cmdSeed(args []string, out io.Writer) error {
 	dir := fs.String("dir", "", "piece store directory (default .p2p-share/<root>)")
 	trackerURL := fs.String("tracker", "", "tracker base URL to announce to, e.g. http://127.0.0.1:6969")
 	announce := fs.String("announce", "", "host:port peers should dial (default: listen address, loopback if wildcard)")
+	var dhtBoot repeatFlag
+	fs.Var(&dhtBoot, "dht", "DHT bootstrap node host:port to announce through (repeatable)")
+	dhtAddr := fs.String("dht-addr", ":0", "UDP address for this seeder's DHT node")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 2 {
-		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-tracker url] [-announce host:port] [-dir pieces] <manifest.json> <file|dir>")
+		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-tracker url] [-dht host:port ...] [-announce host:port] [-dir pieces] <manifest.json> <file|dir>")
 	}
 	node, err := openNode(fs.Arg(0), *dir)
 	if err != nil {
@@ -220,16 +227,31 @@ func cmdSeed(args []string, out io.Writer) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	finishAnnounce := func() {}
-	if *trackerURL != "" {
-		client, err := tracker.NewClient(*trackerURL)
-		if err != nil {
-			return err
-		}
+	if *trackerURL != "" || len(dhtBoot) > 0 {
 		announceAddr, err := resolveAnnounceAddr(ln.Addr(), *announce)
 		if err != nil {
 			return err
 		}
-		finishAnnounce = startAnnouncing(ctx, out, client, m.RootHash, announceAddr)
+		if *trackerURL != "" {
+			client, err := tracker.NewClient(*trackerURL)
+			if err != nil {
+				return err
+			}
+			finishAnnounce = startAnnouncing(ctx, out, client, m.RootHash, announceAddr)
+		}
+		if len(dhtBoot) > 0 {
+			_, portStr, err := net.SplitHostPort(announceAddr)
+			if err != nil {
+				return err
+			}
+			tcpPort, err := strconv.Atoi(portStr)
+			if err != nil {
+				return err
+			}
+			finishDHT := startDHTAnnouncing(ctx, out, *dhtAddr, dhtBoot, m.RootHash, tcpPort)
+			prev := finishAnnounce
+			finishAnnounce = func() { finishDHT(); prev() }
+		}
 	}
 	// A quiet seeder looks identical to a stuck one; report peers
 	// and transfer totals periodically while serving.
@@ -256,6 +278,98 @@ func cmdSeed(args []string, out io.Writer) error {
 	fmt.Fprintf(out, "stopped: uploaded %s, downloaded %s\n",
 		humanBytes(s.Uploaded), humanBytes(s.Downloaded))
 	return nil
+}
+
+// dht [-addr host:port] runs a standalone DHT node until
+// interrupted: a bootstrap point other nodes join through and a
+// holder of peer announces. It serves no pieces itself; seeders
+// and leechers run their own short-lived DHT nodes and meet here.
+func cmdDHT(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("dht", flag.ContinueOnError)
+	addr := fs.String("addr", ":6882", "UDP listen address")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("usage: p2p-share dht [-addr host:port]")
+	}
+	node, err := dht.Listen(*addr)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "dht node %s listening on %s (udp) — Ctrl-C to stop\n", node.ID(), node.Addr())
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	_ = node.Serve(ctx)
+	if err := node.Close(); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "dht stopped: %d known node(s), %d swarm(s) with announced peers\n",
+		node.Routing().Len(), node.Peers().Roots())
+	return nil
+}
+
+// dhtReannounceInterval refreshes a seeder's DHT announce well
+// inside the peer-store TTL (15 minutes), so one lost round of
+// datagrams never drops a live seeder from discovery.
+const dhtReannounceInterval = 5 * time.Minute
+
+// startDHTAnnouncing joins the DHT through the bootstrap nodes
+// and announces tcpPort for rootHash, refreshing until ctx ends.
+// Like the tracker path, a DHT outage never stops seeding:
+// failures are reported and retried on the next tick, since
+// direct -peer connections keep working without discovery. The
+// first attempt runs synchronously so a seeder that prints
+// "announced to DHT" is actually discoverable. The returned
+// function closes the DHT node.
+func startDHTAnnouncing(ctx context.Context, out io.Writer, listenAddr string, bootstraps []string, rootHash string, tcpPort int) func() {
+	root, err := dht.ParseID(rootHash)
+	if err != nil {
+		fmt.Fprintf(out, "dht announce skipped: %v\n", err)
+		return func() {}
+	}
+	node, err := dht.Listen(listenAddr)
+	if err != nil {
+		fmt.Fprintf(out, "dht announce failed (seeding continues): %v\n", err)
+		return func() {}
+	}
+	announceOnce := func() {
+		attemptCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		if err := node.Bootstrap(attemptCtx, bootstraps); err != nil {
+			fmt.Fprintf(out, "dht bootstrap failed (seeding continues, will retry): %v\n", err)
+			return
+		}
+		accepted, err := node.Announce(attemptCtx, root, tcpPort)
+		if err != nil {
+			fmt.Fprintf(out, "dht announce failed (seeding continues, will retry): %v\n", err)
+			return
+		}
+		fmt.Fprintf(out, "announced to DHT as port %d (%d node(s) accepted, %d known)\n",
+			tcpPort, accepted, node.Routing().Len())
+	}
+	announceOnce()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(dhtReannounceInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				announceOnce()
+			}
+		}
+	}()
+	return func() {
+		node.Close()
+		select {
+		case <-done:
+		case <-time.After(6 * time.Second):
+		}
+	}
 }
 
 // humanBytes renders a byte count for terminal output: exact below
@@ -298,13 +412,15 @@ func cmdGet(args []string, out io.Writer) error {
 	output := fs.String("o", "", "output path (default the manifest's file name)")
 	dir := fs.String("dir", "", "piece store directory (default .p2p-share/<root>)")
 	trackerURL := fs.String("tracker", "", "tracker base URL to discover peers from, e.g. http://127.0.0.1:6969")
+	var dhtBoot repeatFlag
+	fs.Var(&dhtBoot, "dht", "DHT bootstrap node host:port to discover peers through (repeatable)")
 	requestTimeout := fs.Duration("request-timeout", 30*time.Second, "free a piece for another peer after this long unanswered")
 	noEndgame := fs.Bool("no-endgame", false, "do not duplicate-request the last pieces (saves duplicate traffic)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url] [-only path ...] [-o out] [-dir pieces] <manifest.json|magnet-link>")
+		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url] [-dht host:port ...] [-only path ...] [-o out] [-dir pieces] <manifest.json|magnet-link>")
 	}
 	// Trackers to try for discovery: the flag first, then any hints
 	// embedded in a magnet link.
@@ -321,7 +437,7 @@ func cmdGet(args []string, out io.Writer) error {
 		}
 		peers = mergePeers(peers, link.Peers)
 		trackers = mergePeers(trackers, link.Trackers)
-		m, discovered, err := resolveMagnetManifest(out, link, peers, trackers, *dir)
+		m, discovered, err := resolveMagnetManifest(out, link, peers, trackers, dhtBoot, *dir)
 		if err != nil {
 			return err
 		}
@@ -381,9 +497,21 @@ func cmdGet(args []string, out io.Writer) error {
 			peers = mergePeers(peers, discovered)
 		}
 	}
+	if !held && !peersDiscovered && len(dhtBoot) > 0 {
+		discovered, err := discoverFromDHT(dhtBoot, m.RootHash)
+		if err != nil {
+			if len(peers) == 0 {
+				return err
+			}
+			fmt.Fprintf(out, "dht discovery failed (using -peer list): %v\n", err)
+		} else {
+			fmt.Fprintf(out, "dht returned %d peer(s)\n", len(discovered))
+			peers = mergePeers(peers, discovered)
+		}
+	}
 	if !held {
 		if len(peers) == 0 {
-			return fmt.Errorf("no peers: pass -peer or -tracker (%d pieces are missing)",
+			return fmt.Errorf("no peers: pass -peer, -tracker or -dht (%d pieces are missing)",
 				len(node.Store().MissingPieces(wantedOrAll(wanted, len(m.Pieces)))))
 		}
 		fmt.Fprintf(out, "downloading %s: %d pieces missing, %d peer(s)\n",
@@ -572,7 +700,7 @@ func clampInterval(seconds int) time.Duration {
 // is verified against the link's root hash inside FetchManifest, so
 // no peer can substitute different content. It also returns any
 // tracker-discovered peers so the download can reuse them.
-func resolveMagnetManifest(out io.Writer, link *magnet.Link, peers, trackers []string, dir string) (*manifest.Manifest, []string, error) {
+func resolveMagnetManifest(out io.Writer, link *magnet.Link, peers, trackers, dhtBoot []string, dir string) (*manifest.Manifest, []string, error) {
 	storeDir := dir
 	if storeDir == "" {
 		storeDir = filepath.Join(".p2p-share", link.RootHash[:12])
@@ -592,8 +720,17 @@ func resolveMagnetManifest(out io.Writer, link *magnet.Link, peers, trackers []s
 		fmt.Fprintf(out, "tracker returned %d peer(s)\n", len(discovered))
 		peers = discovered
 	}
+	if len(peers) == 0 && len(dhtBoot) > 0 {
+		var err error
+		discovered, err = discoverFromDHT(dhtBoot, link.RootHash)
+		if err != nil {
+			return nil, nil, err
+		}
+		fmt.Fprintf(out, "dht returned %d peer(s)\n", len(discovered))
+		peers = discovered
+	}
 	if len(peers) == 0 {
-		return nil, nil, fmt.Errorf("magnet link has no peers or trackers and no manifest is cached; pass -peer or -tracker")
+		return nil, nil, fmt.Errorf("magnet link has no peers or trackers and no manifest is cached; pass -peer, -tracker or -dht")
 	}
 	fmt.Fprintf(out, "fetching manifest for root %s from %d peer(s)\n", link.RootHash, len(peers))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -609,6 +746,28 @@ func resolveMagnetManifest(out io.Writer, link *magnet.Link, peers, trackers []s
 		_ = m.Save(cachePath)
 	}
 	return m, discovered, nil
+}
+
+// discoverFromDHT joins the DHT through the bootstrap nodes with
+// a short-lived node and looks up who announced rootHash. The
+// addresses come back untrusted, like a tracker's: piece hashes
+// still decide what is accepted.
+func discoverFromDHT(bootstraps []string, rootHash string) ([]string, error) {
+	root, err := dht.ParseID(rootHash)
+	if err != nil {
+		return nil, err
+	}
+	node, err := dht.Listen(":0")
+	if err != nil {
+		return nil, err
+	}
+	defer node.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := node.Bootstrap(ctx, bootstraps); err != nil {
+		return nil, err
+	}
+	return node.LookupPeers(ctx, root)
 }
 
 // discoverFromTrackers tries each tracker in order until one

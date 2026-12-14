@@ -31,6 +31,9 @@ missing until each peer can reassemble and verify the whole file.
 - [x] Magnet links: share one URI instead of the manifest file; the
       leecher fetches the manifest from a peer and verifies it
       against the link's root hash (spec: [docs/magnet.md](docs/magnet.md))
+- [x] Trackerless discovery: Kademlia-style DHT over UDP —
+      seeders announce to the nodes closest to the root hash,
+      leechers look them up there (spec: [docs/dht.md](docs/dht.md))
 - [ ] Self-review checklist + public flip
 
 ## Design notes
@@ -76,6 +79,15 @@ missing until each peer can reassemble and verify the whole file.
   piece hashes still decide what is accepted — and optional: direct
   `-peer` connections work with no tracker at all, and a tracker
   outage never stops a seeder or a download that has explicit peers.
+- Discovery need not involve a tracker at all
+  ([docs/dht.md](docs/dht.md)): `seed -dht <bootstrap>` announces
+  to the DHT nodes closest to the root hash and
+  `get -dht <bootstrap>` finds the swarm there — a bare magnet
+  link plus one bootstrap address is enough to fetch the
+  manifest and the file. Announces require a token from
+  `get_peers`, so a node can only announce an address it can
+  receive replies at; like the tracker, the DHT is untrusted and
+  piece hashes still decide what is accepted.
 - A leecher need not take the whole tree
   ([docs/selective-download.md](docs/selective-download.md)):
   `get -only disc2 -only notes.txt` fetches only the pieces those
@@ -121,8 +133,15 @@ go run ./cmd/p2p-share get -peer 127.0.0.1:6881 -only disc2 -o ./album-part albu
 go run ./cmd/p2p-share magnet -peer 127.0.0.1:6881 examples/hello.manifest.json
 go run ./cmd/p2p-share get -o hello-copy.txt 'magnet:?xt=urn:p2p-share:<root>&x.pe=127.0.0.1:6881'
 
+# Or skip the tracker entirely — DHT discovery through one
+# bootstrap node (any participant can be one):
+go run ./cmd/p2p-share dht -addr 127.0.0.1:6882
+go run ./cmd/p2p-share seed -dht 127.0.0.1:6882 examples/hello.manifest.json examples/hello.txt
+go run ./cmd/p2p-share get -dht 127.0.0.1:6882 -o hello-copy.txt examples/hello.manifest.json
+
 # Full end-to-end demo (builds, seeds, downloads, verifies):
 bash examples/demo.sh
 bash examples/demo-selective.sh
 bash examples/demo-magnet.sh
+bash examples/demo-dht.sh
 ```

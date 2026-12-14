@@ -55,6 +55,8 @@ with larger pieces cannot be served until block-level requests exist.
 | 6 | request | 4-byte piece index |
 | 7 | piece | 4-byte piece index + piece data |
 | 8 | cancel | 4-byte piece index |
+| 9 | metadata-request | — (extension: send the manifest) |
+| 10 | metadata | manifest JSON (extension, see [magnet.md](magnet.md)) |
 
 ## Session rules
 
@@ -71,6 +73,13 @@ with larger pieces cannot be served until block-level requests exist.
   malicious piece is discarded, never written to the output file.
 - `cancel` withdraws a request; the piece may still arrive if it was
   already in flight, and is then handled like any other piece.
+- `metadata-request` (type 9, a p2p-share extension) asks for the
+  swarm's manifest so a magnet-link leecher can bootstrap; the
+  `metadata` answer (type 10) is the manifest JSON. It is served
+  regardless of choke state but at most 4 times per connection,
+  and the requester accepts it only if it validates and hashes to
+  the root pinned in the handshake — see [magnet.md](magnet.md).
+  An unsolicited `metadata` message is a protocol violation.
 
 ## Transfer behaviour
 

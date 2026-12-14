@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/Karnchoudhary-99/p2p-share/internal/magnet"
 	"github.com/Karnchoudhary-99/p2p-share/internal/manifest"
 	"github.com/Karnchoudhary-99/p2p-share/internal/store"
 	"github.com/Karnchoudhary-99/p2p-share/internal/swarm"
@@ -28,7 +29,7 @@ func main() {
 
 func run(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: p2p-share <manifest|show|verify|seed|get|tracker> ...")
+		return fmt.Errorf("usage: p2p-share <manifest|show|verify|seed|get|tracker|magnet> ...")
 	}
 	switch args[0] {
 	case "manifest":
@@ -43,6 +44,8 @@ func run(args []string, out io.Writer) error {
 		return cmdGet(args[1:], out)
 	case "tracker":
 		return cmdTracker(args[1:], out)
+	case "magnet":
+		return cmdMagnet(args[1:], out)
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}
@@ -78,6 +81,37 @@ func cmdManifest(args []string, out io.Writer) error {
 		fmt.Fprintf(out, "%s: %d bytes, %d pieces of %d, root %s\nmanifest written to %s\n",
 			m.Name, m.Size, len(m.Pieces), m.PieceSize, m.RootHash, dest)
 	}
+	if link, err := magnet.FromManifest(m, nil, nil); err == nil {
+		fmt.Fprintf(out, "magnet: %s\n", link)
+	}
+	return nil
+}
+
+// magnet [-tracker url ...] [-peer host:port ...] <manifest.json>
+// prints the shareable magnet link for a manifest. Tracker and peer
+// hints ride along in the link so whoever receives it can find the
+// swarm — and fetch the manifest itself from a peer — with nothing
+// else out of band.
+func cmdMagnet(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("magnet", flag.ContinueOnError)
+	var trackers, peers repeatFlag
+	fs.Var(&trackers, "tracker", "tracker base URL to embed as a hint (repeatable)")
+	fs.Var(&peers, "peer", "peer address host:port to embed as a hint (repeatable)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return fmt.Errorf("usage: p2p-share magnet [-tracker url ...] [-peer host:port ...] <manifest.json>")
+	}
+	m, err := manifest.Load(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	link, err := magnet.FromManifest(m, trackers, peers)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(out, link)
 	return nil
 }
 
@@ -92,6 +126,9 @@ func cmdShow(args []string, out io.Writer) error {
 	}
 	fmt.Fprintf(out, "name: %s\nsize: %d\npiece_size: %d\npieces: %d\nroot_hash: %s\n",
 		m.Name, m.Size, m.PieceSize, len(m.Pieces), m.RootHash)
+	if link, err := magnet.FromManifest(m, nil, nil); err == nil {
+		fmt.Fprintf(out, "magnet: %s\n", link)
+	}
 	if m.IsMultiFile() {
 		fmt.Fprintf(out, "files: %d\n", len(m.Files))
 		for _, f := range m.Files {

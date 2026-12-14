@@ -69,6 +69,12 @@ type Node struct {
 	requestsTimedOut  int64
 	endgameDuplicates int64
 	cancelsSent       int64
+	// Web-seed accounting: pieces/bytes landed from HTTP seeds and
+	// per-seed fetch failures (a failure is not fatal — the next
+	// seed or a peer covers the piece — but it is worth reporting).
+	webSeedPieces   int64
+	webSeedBytes    int64
+	webSeedFailures int64
 
 	// keepAliveInterval is read at register time; see
 	// ConfigureKeepAlive.
@@ -176,7 +182,14 @@ type Stats struct {
 	RequestsTimedOut  int64
 	EndgameDuplicates int64
 	CancelsSent       int64
-	Peers             []PeerStats
+	// WebSeedPieces/WebSeedBytes count what HTTP web seeds
+	// contributed (new pieces only for the count; bytes include a
+	// copy that lost the race to a peer). WebSeedFailures counts
+	// individual seed fetch failures.
+	WebSeedPieces   int64
+	WebSeedBytes    int64
+	WebSeedFailures int64
+	Peers           []PeerStats
 }
 
 // Stats snapshots transfer totals and per-peer state.
@@ -187,7 +200,10 @@ func (n *Node) Stats() Stats {
 	s := Stats{Uploaded: n.totalUp, Downloaded: n.totalDown,
 		RequestsTimedOut:  n.requestsTimedOut,
 		EndgameDuplicates: n.endgameDuplicates,
-		CancelsSent:       n.cancelsSent}
+		CancelsSent:       n.cancelsSent,
+		WebSeedPieces:     n.webSeedPieces,
+		WebSeedBytes:      n.webSeedBytes,
+		WebSeedFailures:   n.webSeedFailures}
 	for c, st := range n.peers {
 		s.Peers = append(s.Peers, PeerStats{
 			Addr:       c.RemoteAddr().String(),
@@ -290,6 +306,25 @@ func (n *Node) recordDownload(c *peer.Conn, bytes int) {
 	if st, ok := n.peers[c]; ok {
 		st.transfer.down.add(time.Now(), int64(bytes))
 	}
+}
+
+// recordWebSeedPiece accounts one piece landed from a web seed.
+// Bytes also join the lifetime downloaded total, so a mixed
+// peer+seed download reports one honest number.
+func (n *Node) recordWebSeedPiece(bytes int, isNew bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.totalDown += int64(bytes)
+	n.webSeedBytes += int64(bytes)
+	if isNew {
+		n.webSeedPieces++
+	}
+}
+
+func (n *Node) recordWebSeedFailure() {
+	n.mu.Lock()
+	n.webSeedFailures++
+	n.mu.Unlock()
 }
 
 func (n *Node) recordRequestTimeout() {

@@ -94,6 +94,22 @@ func TestConnFullExchange(t *testing.T) {
 	if err != nil || index != 1 || string(data) != "piece-one" {
 		t.Fatalf("piece = %d %q %v", index, data, err)
 	}
+
+	// B withdraws a request it no longer needs; A reads the cancel.
+	go func() { done <- b.SendCancel(1) }()
+	msg, err = a.Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if index, err := msg.Index(); err != nil || index != 1 || msg.Type != MsgCancel {
+		t.Fatalf("cancel = %s %d %v", msg.Type, index, err)
+	}
+	if err := b.SendCancel(-1); err == nil {
+		t.Fatal("SendCancel(-1) succeeded, want error")
+	}
 }
 
 func TestConnRecvSkipsKeepAlives(t *testing.T) {

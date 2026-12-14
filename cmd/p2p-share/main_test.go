@@ -104,7 +104,7 @@ func TestGetDownloadsFromSeederAndResumes(t *testing.T) {
 	}
 
 	out.Reset()
-	if err := run([]string{"get", "-peer", ln.Addr().String(), "-dir", getDir, "-o", dest, man}, &out); err != nil {
+	if err := run([]string{"get", "-peer", ln.Addr().String(), "-request-timeout", "5s", "-no-endgame", "-dir", getDir, "-o", dest, man}, &out); err != nil {
 		t.Fatalf("get: %v (output %q)", err, out.String())
 	}
 	got, err := os.ReadFile(dest)

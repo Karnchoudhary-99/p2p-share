@@ -19,6 +19,15 @@ import (
 // hold a goroutine (or a dial) open forever.
 const HandshakeTimeout = 10 * time.Second
 
+// DefaultKeepAliveInterval is how often an otherwise idle
+// connection sends a keep-alive frame. Receivers skip keep-alives,
+// but the frame proves the peer is alive: without it, a healthy
+// peer that simply has nothing to say (a seeder whose pieces nobody
+// currently needs, say) looks exactly like a stalled one and is
+// dropped by the download silence timeout, and middleboxes are
+// free to reap the idle connection in the meantime.
+const DefaultKeepAliveInterval = 30 * time.Second
+
 // Node is one participant in one swarm: a manifest, the store of
 // pieces held for it, and the set of live peer connections. The same
 // Node both serves pieces to peers that connect to it (Serve /
@@ -44,6 +53,17 @@ type Node struct {
 	// finished download can still report what it cost.
 	totalUp   int64
 	totalDown int64
+	// Download-scheduling counters (see DownloadOptions):
+	// requests that timed out and freed their piece, endgame
+	// duplicate requests issued, and cancels sent to withdraw
+	// requests that lost the race or were re-issued.
+	requestsTimedOut  int64
+	endgameDuplicates int64
+	cancelsSent       int64
+
+	// keepAliveInterval is read at register time; see
+	// ConfigureKeepAlive.
+	keepAliveInterval time.Duration
 
 	choker *choker
 	// chokeRefs counts the Serve/Download/HandleConn calls keeping
@@ -64,6 +84,8 @@ type connState struct {
 	interested bool
 	choked     bool
 	transfer   peerTransfer
+	// done stops this connection's keep-alive goroutine.
+	done chan struct{}
 }
 
 // New creates a Node for manifest m backed by store st, which must
@@ -85,9 +107,10 @@ func New(m *manifest.Manifest, st *store.Store) (*Node, error) {
 		return nil, err
 	}
 	return &Node{m: m, st: st, id: id, root: root,
-		peers:    make(map[*peer.Conn]*connState),
-		choker:   newChoker(ChokeConfig{}),
-		acquired: make(chan struct{}, 1)}, nil
+		peers:             make(map[*peer.Conn]*connState),
+		keepAliveInterval: DefaultKeepAliveInterval,
+		choker:            newChoker(ChokeConfig{}),
+		acquired:          make(chan struct{}, 1)}, nil
 }
 
 // ConfigureChoking replaces the tit-for-tat policy parameters.
@@ -133,7 +156,14 @@ type PeerStats struct {
 type Stats struct {
 	Uploaded   int64
 	Downloaded int64
-	Peers      []PeerStats
+	// RequestsTimedOut counts piece requests freed by
+	// RequestTimeout, EndgameDuplicates duplicate requests issued
+	// in endgame mode, CancelsSent cancel messages withdrawing
+	// requests that lost the endgame race or were re-issued.
+	RequestsTimedOut  int64
+	EndgameDuplicates int64
+	CancelsSent       int64
+	Peers             []PeerStats
 }
 
 // Stats snapshots transfer totals and per-peer state.
@@ -141,7 +171,10 @@ func (n *Node) Stats() Stats {
 	now := time.Now()
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	s := Stats{Uploaded: n.totalUp, Downloaded: n.totalDown}
+	s := Stats{Uploaded: n.totalUp, Downloaded: n.totalDown,
+		RequestsTimedOut:  n.requestsTimedOut,
+		EndgameDuplicates: n.endgameDuplicates,
+		CancelsSent:       n.cancelsSent}
 	for c, st := range n.peers {
 		s.Peers = append(s.Peers, PeerStats{
 			Addr:       c.RemoteAddr().String(),
@@ -159,15 +192,51 @@ func (n *Node) Stats() Stats {
 	return s
 }
 
+// ConfigureKeepAlive sets how often idle connections send a
+// keep-alive frame. Zero or negative disables keep-alives. It
+// applies to connections registered after the call; call before
+// Serve or Download.
+func (n *Node) ConfigureKeepAlive(interval time.Duration) {
+	n.mu.Lock()
+	n.keepAliveInterval = interval
+	n.mu.Unlock()
+}
+
 func (n *Node) register(c *peer.Conn) {
 	n.mu.Lock()
-	n.peers[c] = &connState{choked: true}
+	st := &connState{choked: true, done: make(chan struct{})}
+	n.peers[c] = st
+	interval := n.keepAliveInterval
 	n.mu.Unlock()
+	if interval > 0 {
+		go keepAliveLoop(c, interval, st.done)
+	}
+}
+
+// keepAliveLoop sends a keep-alive frame every interval until done
+// closes. A failed send ends the loop: the connection is going
+// away and its own receive loop will report the error.
+func keepAliveLoop(c *peer.Conn, interval time.Duration, done <-chan struct{}) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-ticker.C:
+			if err := c.SendKeepAlive(); err != nil {
+				return
+			}
+		}
+	}
 }
 
 func (n *Node) unregister(c *peer.Conn) {
 	n.mu.Lock()
-	delete(n.peers, c)
+	if st, ok := n.peers[c]; ok {
+		close(st.done)
+		delete(n.peers, c)
+	}
 	n.mu.Unlock()
 	// A departed peer may have held a merit or optimistic slot;
 	// re-rank now so the slot is not idle until the next tick.
@@ -208,6 +277,24 @@ func (n *Node) recordDownload(c *peer.Conn, bytes int) {
 	if st, ok := n.peers[c]; ok {
 		st.transfer.down.add(time.Now(), int64(bytes))
 	}
+}
+
+func (n *Node) recordRequestTimeout() {
+	n.mu.Lock()
+	n.requestsTimedOut++
+	n.mu.Unlock()
+}
+
+func (n *Node) recordEndgameDuplicate() {
+	n.mu.Lock()
+	n.endgameDuplicates++
+	n.mu.Unlock()
+}
+
+func (n *Node) recordCancelSent() {
+	n.mu.Lock()
+	n.cancelsSent++
+	n.mu.Unlock()
 }
 
 // rechoke re-ranks interested peers and sends choke/unchoke for

@@ -21,7 +21,8 @@ missing until each peer can reassemble and verify the whole file.
 - [x] Peer discovery via HTTP tracker (announce/refresh/stopped,
       expiry; spec: [docs/tracker.md](docs/tracker.md))
 - [x] End-to-end demo script (`examples/demo.sh`)
-- [ ] Request timeouts per piece, endgame mode
+- [x] Request timeouts per piece, endgame mode
+      (spec: [docs/download.md](docs/download.md))
 - [ ] Self-review checklist + public flip
 
 ## Design notes
@@ -37,6 +38,13 @@ missing until each peer can reassemble and verify the whole file.
   goes silent is dropped and its in-flight pieces are re-requested
   from the remaining peers. Pieces persist in `.p2p-share/<root>/`,
   so an interrupted `get` resumes.
+- A slow peer cannot hold the tail hostage
+  ([docs/download.md](docs/download.md)): a request unanswered for
+  30 s (`-request-timeout`) frees its piece for another peer, and
+  once every missing piece is in flight, endgame mode
+  duplicate-requests the remainder — first copy wins, the rest are
+  cancelled (`-no-endgame` opts out). `get` reports timeouts,
+  duplicates and cancels when any happen.
 - Upload slots are tit-for-tat: interested peers are re-ranked every
   10 s by recent throughput and only the top 4 (plus one rotating
   optimistic peer) stay unchoked — seeders favour fast downloaders,

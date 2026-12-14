@@ -126,6 +126,17 @@ func (c *Conn) SendRequest(index int) error {
 	}
 	return c.Send(msg)
 }
+
+// SendCancel withdraws a previous request for piece index — the
+// piece arrived from another peer (endgame), or the request timed
+// out and is being re-issued elsewhere.
+func (c *Conn) SendCancel(index int) error {
+	msg, err := NewCancel(index)
+	if err != nil {
+		return err
+	}
+	return c.Send(msg)
+}
 func (c *Conn) SendPiece(index int, data []byte) error {
 	msg, err := NewPiece(index, data)
 	if err != nil {

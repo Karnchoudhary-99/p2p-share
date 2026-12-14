@@ -95,7 +95,16 @@ func cmdShow(args []string, out io.Writer) error {
 	if m.IsMultiFile() {
 		fmt.Fprintf(out, "files: %d\n", len(m.Files))
 		for _, f := range m.Files {
-			fmt.Fprintf(out, "  %s (%d bytes)\n", f.Path, f.Size)
+			// Piece ranges are what a selective `get -only` would
+			// fetch for this file, boundary pieces included.
+			switch first, last, ok := m.PieceRange(f); {
+			case !ok:
+				fmt.Fprintf(out, "  %s (%d bytes, no pieces)\n", f.Path, f.Size)
+			case first == last:
+				fmt.Fprintf(out, "  %s (%d bytes, piece %d)\n", f.Path, f.Size, first)
+			default:
+				fmt.Fprintf(out, "  %s (%d bytes, pieces %d-%d)\n", f.Path, f.Size, first, last)
+			}
 		}
 	}
 	return nil
@@ -223,24 +232,28 @@ func humanBytes(n int64) string {
 	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
-// peerList collects repeated -peer flags.
-type peerList []string
+// repeatFlag collects a repeated string flag (-peer, -only).
+type repeatFlag []string
 
-func (p *peerList) String() string { return fmt.Sprint([]string(*p)) }
-func (p *peerList) Set(v string) error {
+func (p *repeatFlag) String() string { return fmt.Sprint([]string(*p)) }
+func (p *repeatFlag) Set(v string) error {
 	*p = append(*p, v)
 	return nil
 }
 
-// get -peer host:port [-peer ...] [-o out] [-dir pieces] <manifest.json>
-// downloads every missing piece rarest-first from the given peers and
-// assembles the file (or, for a multi-file manifest, the directory
-// tree under -o). Pieces already in the store are kept, so an
-// interrupted get resumes where it left off.
+// get -peer host:port [-peer ...] [-only path ...] [-o out]
+// [-dir pieces] <manifest.json> downloads every missing piece
+// rarest-first from the given peers and assembles the file (or, for
+// a multi-file manifest, the directory tree under -o). With -only,
+// just the named files/directories of a multi-file manifest are
+// fetched and assembled; pieces no selected file needs are never
+// requested. Pieces already in the store are kept, so an interrupted
+// get resumes where it left off.
 func cmdGet(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("get", flag.ContinueOnError)
-	var peers peerList
+	var peers, only repeatFlag
 	fs.Var(&peers, "peer", "peer address host:port (repeatable)")
+	fs.Var(&only, "only", "file or directory to download from a multi-file manifest (repeatable; default: everything)")
 	output := fs.String("o", "", "output path (default the manifest's file name)")
 	dir := fs.String("dir", "", "piece store directory (default .p2p-share/<root>)")
 	trackerURL := fs.String("tracker", "", "tracker base URL to discover peers from, e.g. http://127.0.0.1:6969")
@@ -250,13 +263,34 @@ func cmdGet(args []string, out io.Writer) error {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url] [-o out] [-dir pieces] <manifest.json>")
+		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url] [-only path ...] [-o out] [-dir pieces] <manifest.json>")
 	}
 	node, err := openNode(fs.Arg(0), *dir)
 	if err != nil {
 		return err
 	}
 	m := node.Manifest()
+	// Resolve the selection before touching the network: a typo'd
+	// -only must fail fast, not after a download.
+	var sel *manifest.Selection
+	if len(only) > 0 {
+		var err error
+		sel, err = m.Select(only)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "selected %d of %d files (%d bytes, %d of %d pieces)\n",
+			len(sel.Files), len(m.Files), sel.Bytes, len(sel.Pieces), len(m.Pieces))
+	}
+	// wanted is nil for a full download (every piece) and the
+	// selection's piece set otherwise — an empty non-nil slice when
+	// only empty files were selected, meaning nothing to fetch.
+	var wanted []int
+	held := node.Store().Complete()
+	if sel != nil {
+		wanted = append([]int{}, sel.Pieces...)
+		held = node.Store().HasAll(sel.Pieces)
+	}
 	dest := *output
 	if dest == "" {
 		// The manifest is untrusted input: never let its name walk
@@ -266,7 +300,7 @@ func cmdGet(args []string, out io.Writer) error {
 			return fmt.Errorf("manifest name %q is not a safe output name; pass -o", m.Name)
 		}
 	}
-	if !node.Store().Complete() {
+	if !held {
 		if *trackerURL != "" {
 			discovered, err := discoverPeers(*trackerURL, m.RootHash)
 			if err != nil {
@@ -280,17 +314,18 @@ func cmdGet(args []string, out io.Writer) error {
 			}
 		}
 		if len(peers) == 0 {
-			return fmt.Errorf("no peers: pass -peer or -tracker (%d of %d pieces are missing)",
-				len(node.Store().Missing()), len(m.Pieces))
+			return fmt.Errorf("no peers: pass -peer or -tracker (%d pieces are missing)",
+				len(node.Store().MissingPieces(wantedOrAll(wanted, len(m.Pieces)))))
 		}
-		fmt.Fprintf(out, "downloading %s: %d/%d pieces held, %d peer(s)\n",
-			m.Name, node.Store().Count(), len(m.Pieces), len(peers))
+		fmt.Fprintf(out, "downloading %s: %d pieces missing, %d peer(s)\n",
+			m.Name, len(node.Store().MissingPieces(wantedOrAll(wanted, len(m.Pieces)))), len(peers))
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer stop()
 		start := time.Now()
 		err := node.Download(ctx, peers, swarm.DownloadOptions{
 			RequestTimeout: *requestTimeout,
 			NoEndgame:      *noEndgame,
+			Wanted:         wanted,
 			OnProgress: func(have, total int) {
 				fmt.Fprintf(out, "\r%d/%d pieces", have, total)
 			},
@@ -312,6 +347,14 @@ func cmdGet(args []string, out io.Writer) error {
 			fmt.Fprintf(out, "scheduling: %d request(s) timed out, %d endgame duplicate(s), %d cancel(s) sent\n",
 				s.RequestsTimedOut, s.EndgameDuplicates, s.CancelsSent)
 		}
+	}
+	if sel != nil {
+		if err := node.Store().AssembleSelection(dest, sel); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "done: %s (%d of %d files, %d bytes, root %s)\n",
+			dest, len(sel.Files), len(m.Files), sel.Bytes, m.RootHash)
+		return nil
 	}
 	if err := node.Store().Assemble(dest); err != nil {
 		return err
@@ -483,4 +526,17 @@ func mergePeers(explicit, discovered []string) []string {
 		}
 	}
 	return merged
+}
+
+// wantedOrAll expands a nil wanted set (full download) to every
+// piece index, for counting what is missing.
+func wantedOrAll(wanted []int, total int) []int {
+	if wanted != nil {
+		return wanted
+	}
+	all := make([]int, total)
+	for i := range all {
+		all[i] = i
+	}
+	return all
 }

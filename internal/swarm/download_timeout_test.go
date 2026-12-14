@@ -274,11 +274,13 @@ func TestExpireRequestsAbandonsThenCancels(t *testing.T) {
 	defer theirs.Close()
 
 	d := &download{
-		node:     node,
-		opts:     DownloadOptions{RequestTimeout: time.Second}.withDefaults(),
-		picker:   NewPicker(len(m.Pieces)),
-		inflight: make(map[int]map[*dlPeer]time.Time),
-		peers:    make(map[*dlPeer]struct{}),
+		node:      node,
+		opts:      DownloadOptions{RequestTimeout: time.Second}.withDefaults(),
+		wanted:    []int{0, 1},
+		wantedSet: map[int]bool{0: true, 1: true},
+		picker:    NewPicker(len(m.Pieces)),
+		inflight:  make(map[int]map[*dlPeer]time.Time),
+		peers:     make(map[*dlPeer]struct{}),
 	}
 	p := &dlPeer{
 		conn:      ours,
@@ -358,9 +360,11 @@ func TestDuplicatePieceArrivalReportedOnce(t *testing.T) {
 			progress = append(progress, [2]int{have, total})
 			mu.Unlock()
 		}}.withDefaults(),
-		picker:   NewPicker(len(m.Pieces)),
-		inflight: make(map[int]map[*dlPeer]time.Time),
-		peers:    make(map[*dlPeer]struct{}),
+		wanted:    []int{0, 1},
+		wantedSet: map[int]bool{0: true, 1: true},
+		picker:    NewPicker(len(m.Pieces)),
+		inflight:  make(map[int]map[*dlPeer]time.Time),
+		peers:     make(map[*dlPeer]struct{}),
 	}
 	root, err := peer.RootHashFromHex(m.RootHash)
 	if err != nil {

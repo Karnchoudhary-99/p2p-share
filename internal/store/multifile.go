@@ -97,12 +97,47 @@ func fileIndex(m *manifest.Manifest, path string) int {
 	return -1
 }
 
-// assembleMulti writes the downloaded tree under out (created if
-// needed), splitting the verified piece stream back into files by
-// the manifest table. Paths were validated as safe relative paths
-// when the manifest loaded, and are re-checked here before joining,
-// so a crafted manifest cannot write outside out.
-func (s *Store) assembleMulti(out string) error {
+// AssembleSelection writes only the selected files of a multi-file
+// manifest under out, once every piece the selection needs is held.
+// Unselected files are not created — not even as empty placeholders —
+// so the output tree contains exactly what was asked for. Boundary
+// pieces shared with unselected neighbours contribute only the
+// selected files' byte ranges.
+func (s *Store) AssembleSelection(out string, sel *manifest.Selection) error {
+	if sel == nil || len(sel.Files) == 0 {
+		return fmt.Errorf("empty selection")
+	}
+	if missing := s.MissingPieces(sel.Pieces); len(missing) > 0 {
+		return fmt.Errorf("missing %d pieces needed for the selection", len(missing))
+	}
+	return s.assembleMulti(out, sel.Files)
+}
+
+// MissingPieces lists which of the given piece indexes are not yet
+// held, in the order given. With a selection's piece set this is
+// the selective-download work list; HasAll is its completion check.
+func (s *Store) MissingPieces(pieces []int) []int {
+	var out []int
+	for _, i := range pieces {
+		if !s.Has(i) {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// HasAll reports whether every given piece index is held. An empty
+// set is trivially complete (a selection of empty files).
+func (s *Store) HasAll(pieces []int) bool {
+	return len(s.MissingPieces(pieces)) == 0
+}
+
+// assembleMulti writes the given files of the downloaded tree under
+// out (created if needed), splitting the verified piece stream back
+// into files by the manifest table. Paths were validated as safe
+// relative paths when the manifest loaded, and are re-checked here
+// before joining, so a crafted manifest cannot write outside out.
+func (s *Store) assembleMulti(out string, files []manifest.FileEntry) error {
 	if info, err := os.Stat(out); err == nil && !info.IsDir() {
 		return fmt.Errorf("%s exists and is not a directory", out)
 	}
@@ -121,7 +156,7 @@ func (s *Store) assembleMulti(out string) error {
 		cache = map[int][]byte{i: data}
 		return data, nil
 	}
-	for _, entry := range s.m.Files {
+	for _, entry := range files {
 		if !manifest.SafeRelPath(entry.Path) {
 			return fmt.Errorf("unsafe file path %q in manifest", entry.Path)
 		}

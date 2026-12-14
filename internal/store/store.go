@@ -161,7 +161,7 @@ func (s *Store) Assemble(out string) error {
 		return fmt.Errorf("missing %d pieces", len(s.Missing()))
 	}
 	if s.m.IsMultiFile() {
-		return s.assembleMulti(out)
+		return s.assembleMulti(out, s.m.Files)
 	}
 	f, err := os.Create(out)
 	if err != nil {

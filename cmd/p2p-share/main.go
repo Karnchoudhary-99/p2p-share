@@ -48,7 +48,8 @@ func run(args []string, out io.Writer) error {
 	}
 }
 
-// manifest <file> [-piece-size N] [-o out.json] writes a piece manifest.
+// manifest <file|dir> [-piece-size N] [-o out.json] writes a piece
+// manifest; a directory becomes a multi-file manifest for the tree.
 func cmdManifest(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("manifest", flag.ContinueOnError)
 	pieceSize := fs.Int64("piece-size", manifest.DefaultPieceSize, "piece size in bytes")
@@ -57,9 +58,9 @@ func cmdManifest(args []string, out io.Writer) error {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: p2p-share manifest [-piece-size N] [-o out] <file>")
+		return fmt.Errorf("usage: p2p-share manifest [-piece-size N] [-o out] <file|dir>")
 	}
-	m, err := manifest.Build(fs.Arg(0), *pieceSize)
+	m, err := manifest.BuildPath(fs.Arg(0), *pieceSize)
 	if err != nil {
 		return err
 	}
@@ -70,8 +71,13 @@ func cmdManifest(args []string, out io.Writer) error {
 	if err := m.Save(dest); err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "%s: %d bytes, %d pieces of %d, root %s\nmanifest written to %s\n",
-		m.Name, m.Size, len(m.Pieces), m.PieceSize, m.RootHash, dest)
+	if m.IsMultiFile() {
+		fmt.Fprintf(out, "%s: %d files, %d bytes, %d pieces of %d, root %s\nmanifest written to %s\n",
+			m.Name, len(m.Files), m.Size, len(m.Pieces), m.PieceSize, m.RootHash, dest)
+	} else {
+		fmt.Fprintf(out, "%s: %d bytes, %d pieces of %d, root %s\nmanifest written to %s\n",
+			m.Name, m.Size, len(m.Pieces), m.PieceSize, m.RootHash, dest)
+	}
 	return nil
 }
 
@@ -86,31 +92,26 @@ func cmdShow(args []string, out io.Writer) error {
 	}
 	fmt.Fprintf(out, "name: %s\nsize: %d\npiece_size: %d\npieces: %d\nroot_hash: %s\n",
 		m.Name, m.Size, m.PieceSize, len(m.Pieces), m.RootHash)
+	if m.IsMultiFile() {
+		fmt.Fprintf(out, "files: %d\n", len(m.Files))
+		for _, f := range m.Files {
+			fmt.Fprintf(out, "  %s (%d bytes)\n", f.Path, f.Size)
+		}
+	}
 	return nil
 }
 
-// verify <manifest.json> <file> checks every piece of file.
+// verify <manifest.json> <file|dir> checks every piece in place.
 func cmdVerify(args []string, out io.Writer) error {
 	if len(args) != 2 {
-		return fmt.Errorf("usage: p2p-share verify <manifest.json> <file>")
+		return fmt.Errorf("usage: p2p-share verify <manifest.json> <file|dir>")
 	}
 	m, err := manifest.Load(args[0])
 	if err != nil {
 		return err
 	}
-	f, err := os.Open(args[1])
-	if err != nil {
+	if err := m.VerifyPath(args[1]); err != nil {
 		return err
-	}
-	defer f.Close()
-	for _, p := range m.Pieces {
-		buf := make([]byte, p.Length)
-		if _, err := f.ReadAt(buf, p.Offset); err != nil {
-			return fmt.Errorf("piece %d: %w", p.Index, err)
-		}
-		if !m.VerifyPiece(p.Index, buf) {
-			return fmt.Errorf("piece %d hash mismatch", p.Index)
-		}
 	}
 	fmt.Fprintf(out, "ok: %d pieces verified, root %s\n", len(m.Pieces), m.RootHash)
 	return nil
@@ -137,9 +138,9 @@ func openNode(manifestPath, dir string) (*swarm.Node, error) {
 	return swarm.New(m, st)
 }
 
-// seed [-addr host:port] [-dir pieces] <manifest.json> <file> imports
-// file into the piece store (verifying every piece against the
-// manifest) and serves it to peers until interrupted.
+// seed [-addr host:port] [-dir pieces] <manifest.json> <file|dir>
+// imports the file or tree into the piece store (verifying every
+// piece against the manifest) and serves it until interrupted.
 func cmdSeed(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("seed", flag.ContinueOnError)
 	addr := fs.String("addr", ":6881", "listen address")
@@ -150,13 +151,13 @@ func cmdSeed(args []string, out io.Writer) error {
 		return err
 	}
 	if fs.NArg() != 2 {
-		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-tracker url] [-announce host:port] [-dir pieces] <manifest.json> <file>")
+		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-tracker url] [-announce host:port] [-dir pieces] <manifest.json> <file|dir>")
 	}
 	node, err := openNode(fs.Arg(0), *dir)
 	if err != nil {
 		return err
 	}
-	if err := node.Store().ImportFile(fs.Arg(1)); err != nil {
+	if err := node.Store().ImportPath(fs.Arg(1)); err != nil {
 		return err
 	}
 	ln, err := net.Listen("tcp", *addr)
@@ -233,7 +234,8 @@ func (p *peerList) Set(v string) error {
 
 // get -peer host:port [-peer ...] [-o out] [-dir pieces] <manifest.json>
 // downloads every missing piece rarest-first from the given peers and
-// assembles the file. Pieces already in the store are kept, so an
+// assembles the file (or, for a multi-file manifest, the directory
+// tree under -o). Pieces already in the store are kept, so an
 // interrupted get resumes where it left off.
 func cmdGet(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("get", flag.ContinueOnError)
@@ -314,7 +316,11 @@ func cmdGet(args []string, out io.Writer) error {
 	if err := node.Store().Assemble(dest); err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "done: %s (%d bytes, root %s)\n", dest, m.Size, m.RootHash)
+	if m.IsMultiFile() {
+		fmt.Fprintf(out, "done: %s (%d files, %d bytes, root %s)\n", dest, len(m.Files), m.Size, m.RootHash)
+	} else {
+		fmt.Fprintf(out, "done: %s (%d bytes, root %s)\n", dest, m.Size, m.RootHash)
+	}
 	return nil
 }
 

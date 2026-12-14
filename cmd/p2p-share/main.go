@@ -98,20 +98,21 @@ func cmdManifest(args []string, out io.Writer) error {
 // else out of band.
 func cmdMagnet(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("magnet", flag.ContinueOnError)
-	var trackers, peers repeatFlag
+	var trackers, peers, webSeeds repeatFlag
 	fs.Var(&trackers, "tracker", "tracker base URL to embed as a hint (repeatable)")
 	fs.Var(&peers, "peer", "peer address host:port to embed as a hint (repeatable)")
+	fs.Var(&webSeeds, "webseed", "http(s) URL hosting the file/stream to embed as a hint (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: p2p-share magnet [-tracker url ...] [-peer host:port ...] <manifest.json>")
+		return fmt.Errorf("usage: p2p-share magnet [-tracker url ...] [-peer host:port ...] [-webseed url ...] <manifest.json>")
 	}
 	m, err := manifest.Load(fs.Arg(0))
 	if err != nil {
 		return err
 	}
-	link, err := magnet.FromManifest(m, trackers, peers)
+	link, err := magnet.FromManifestWithHints(m, trackers, peers, webSeeds)
 	if err != nil {
 		return err
 	}
@@ -414,13 +415,15 @@ func cmdGet(args []string, out io.Writer) error {
 	trackerURL := fs.String("tracker", "", "tracker base URL to discover peers from, e.g. http://127.0.0.1:6969")
 	var dhtBoot repeatFlag
 	fs.Var(&dhtBoot, "dht", "DHT bootstrap node host:port to discover peers through (repeatable)")
+	var webSeeds repeatFlag
+	fs.Var(&webSeeds, "webseed", "http(s) URL hosting the file/stream; pieces are range-fetched and hash-verified (repeatable)")
 	requestTimeout := fs.Duration("request-timeout", 30*time.Second, "free a piece for another peer after this long unanswered")
 	noEndgame := fs.Bool("no-endgame", false, "do not duplicate-request the last pieces (saves duplicate traffic)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url] [-dht host:port ...] [-only path ...] [-o out] [-dir pieces] <manifest.json|magnet-link>")
+		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url] [-dht host:port ...] [-webseed url ...] [-only path ...] [-o out] [-dir pieces] <manifest.json|magnet-link>")
 	}
 	// Trackers to try for discovery: the flag first, then any hints
 	// embedded in a magnet link.
@@ -437,6 +440,7 @@ func cmdGet(args []string, out io.Writer) error {
 		}
 		peers = mergePeers(peers, link.Peers)
 		trackers = mergePeers(trackers, link.Trackers)
+		webSeeds = mergePeers(webSeeds, link.WebSeeds)
 		m, discovered, err := resolveMagnetManifest(out, link, peers, trackers, dhtBoot, *dir)
 		if err != nil {
 			return err
@@ -488,7 +492,7 @@ func cmdGet(args []string, out io.Writer) error {
 	if !held && !peersDiscovered && len(trackers) > 0 {
 		discovered, err := discoverFromTrackers(trackers, m.RootHash)
 		if err != nil {
-			if len(peers) == 0 {
+			if len(peers) == 0 && len(webSeeds) == 0 {
 				return err
 			}
 			fmt.Fprintf(out, "tracker discovery failed (using -peer list): %v\n", err)
@@ -500,7 +504,7 @@ func cmdGet(args []string, out io.Writer) error {
 	if !held && !peersDiscovered && len(dhtBoot) > 0 {
 		discovered, err := discoverFromDHT(dhtBoot, m.RootHash)
 		if err != nil {
-			if len(peers) == 0 {
+			if len(peers) == 0 && len(webSeeds) == 0 {
 				return err
 			}
 			fmt.Fprintf(out, "dht discovery failed (using -peer list): %v\n", err)
@@ -510,12 +514,12 @@ func cmdGet(args []string, out io.Writer) error {
 		}
 	}
 	if !held {
-		if len(peers) == 0 {
-			return fmt.Errorf("no peers: pass -peer, -tracker or -dht (%d pieces are missing)",
+		if len(peers) == 0 && len(webSeeds) == 0 {
+			return fmt.Errorf("no peers or web seeds: pass -peer, -tracker, -dht or -webseed (%d pieces are missing)",
 				len(node.Store().MissingPieces(wantedOrAll(wanted, len(m.Pieces)))))
 		}
-		fmt.Fprintf(out, "downloading %s: %d pieces missing, %d peer(s)\n",
-			m.Name, len(node.Store().MissingPieces(wantedOrAll(wanted, len(m.Pieces)))), len(peers))
+		fmt.Fprintf(out, "downloading %s: %d pieces missing, %d peer(s), %d web seed(s)\n",
+			m.Name, len(node.Store().MissingPieces(wantedOrAll(wanted, len(m.Pieces)))), len(peers), len(webSeeds))
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer stop()
 		start := time.Now()
@@ -523,6 +527,7 @@ func cmdGet(args []string, out io.Writer) error {
 			RequestTimeout: *requestTimeout,
 			NoEndgame:      *noEndgame,
 			Wanted:         wanted,
+			WebSeeds:       webSeeds,
 			OnProgress: func(have, total int) {
 				fmt.Fprintf(out, "\r%d/%d pieces", have, total)
 			},
@@ -540,6 +545,10 @@ func cmdGet(args []string, out io.Writer) error {
 		fmt.Fprintf(out, "transferred: downloaded %s, uploaded %s in %s (avg %s/s down)\n",
 			humanBytes(s.Downloaded), humanBytes(s.Uploaded),
 			elapsed.Round(time.Millisecond), humanBytes(int64(rate)))
+		if s.WebSeedPieces > 0 || s.WebSeedFailures > 0 {
+			fmt.Fprintf(out, "web seeds: %d piece(s), %s, %d failed fetch(es)\n",
+				s.WebSeedPieces, humanBytes(s.WebSeedBytes), s.WebSeedFailures)
+		}
 		if s.RequestsTimedOut > 0 || s.EndgameDuplicates > 0 {
 			fmt.Fprintf(out, "scheduling: %d request(s) timed out, %d endgame duplicate(s), %d cancel(s) sent\n",
 				s.RequestsTimedOut, s.EndgameDuplicates, s.CancelsSent)

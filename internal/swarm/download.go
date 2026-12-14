@@ -168,6 +168,31 @@ func (n *Node) Download(ctx context.Context, addrs []string, opts DownloadOption
 		}
 	}()
 
+	// The request-timeout reaper frees pieces whose requests went
+	// unanswered, so a slow-but-connected peer cannot hold the
+	// tail hostage until PeerTimeout. It ticks a few times per
+	// timeout window, clamped so tiny test timeouts still expire
+	// promptly and the default does not spin.
+	go func() {
+		interval := opts.RequestTimeout / 4
+		if interval < 10*time.Millisecond {
+			interval = 10 * time.Millisecond
+		}
+		if interval > time.Second {
+			interval = time.Second
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				d.expireRequests(now)
+			}
+		}
+	}()
+
 	var wg sync.WaitGroup
 	for _, addr := range addrs {
 		wg.Add(1)
@@ -568,6 +593,72 @@ func (d *download) settlePiece(index int, winner *dlPeer) []*dlPeer {
 	}
 	delete(d.inflight, index)
 	return losers
+}
+
+// expireRequests is one reaper pass at time now. An active request
+// older than RequestTimeout is abandoned: the piece leaves the
+// in-flight set so another peer can fetch it, but the request to
+// the slow peer is left outstanding (it may still deliver, and
+// re-asking it would only restart its work) and keeps occupying
+// that peer's pipeline slot. An abandoned request that stays
+// undelivered for a second RequestTimeout with nobody else actively
+// fetching the piece is cancelled outright and the piece returns to
+// the pool for a fresh request — that covers a peer that silently
+// ignores requests while staying connected. Outstanding requests
+// for pieces that arrived by another route (an inbound connection)
+// are likewise cancelled and cleared. Peers are woken whenever
+// anything was freed, so freed pieces are re-requested at once
+// rather than on the next message.
+func (d *download) expireRequests(now time.Time) {
+	type cancelReq struct {
+		p     *dlPeer
+		index int
+	}
+	var cancels []cancelReq
+	timedOut := 0
+
+	d.mu.Lock()
+	for index, holders := range d.inflight {
+		for p, sent := range holders {
+			if now.Sub(sent) >= d.opts.RequestTimeout {
+				delete(holders, p)
+				p.abandoned[index] = now
+				timedOut++
+			}
+		}
+		if len(holders) == 0 {
+			delete(d.inflight, index)
+		}
+	}
+	for p := range d.peers {
+		for index := range p.mine {
+			_, active := d.inflight[index][p]
+			switch {
+			case d.node.st.Has(index):
+				// Arrived via another route; withdraw.
+				d.unclaimLocked(p, index)
+				cancels = append(cancels, cancelReq{p, index})
+			case !active && len(d.inflight[index]) == 0 &&
+				now.Sub(p.abandoned[index]) >= d.opts.RequestTimeout:
+				d.unclaimLocked(p, index)
+				cancels = append(cancels, cancelReq{p, index})
+			}
+		}
+	}
+	d.mu.Unlock()
+
+	if timedOut == 0 && len(cancels) == 0 {
+		return
+	}
+	for i := 0; i < timedOut; i++ {
+		d.node.recordRequestTimeout()
+	}
+	for _, c := range cancels {
+		if err := c.p.conn.SendCancel(c.index); err == nil {
+			d.node.recordCancelSent()
+		}
+	}
+	d.notifyOthers(nil)
 }
 
 // releasePeer returns a departing peer's in-flight pieces to the pool

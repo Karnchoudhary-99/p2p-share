@@ -5,13 +5,16 @@ package manifest
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
+	"strings"
 )
 
 // DefaultPieceSize is used when a caller passes a non-positive piece size.
@@ -25,12 +28,24 @@ type Piece struct {
 	SHA256 string `json:"sha256"` // hex-encoded
 }
 
-// Manifest is the complete description of one shared file.
+// FileEntry is one file inside a multi-file (directory) manifest.
+// Path is slash-separated and relative to the shared root; Offset is
+// where the file starts in the concatenated piece stream, so a piece
+// may span the boundary between two files (as in BitTorrent).
+type FileEntry struct {
+	Path   string `json:"path"`
+	Size   int64  `json:"size"`
+	Offset int64  `json:"offset"`
+}
+
+// Manifest is the complete description of one shared file, or — when
+// Files is non-empty — of a whole directory tree shared as one swarm.
 type Manifest struct {
-	Name      string  `json:"name"`
-	Size      int64   `json:"size"`
-	PieceSize int64   `json:"piece_size"`
-	Pieces    []Piece `json:"pieces"`
+	Name      string      `json:"name"`
+	Size      int64       `json:"size"`
+	PieceSize int64       `json:"piece_size"`
+	Files     []FileEntry `json:"files,omitempty"`
+	Pieces    []Piece     `json:"pieces"`
 	// RootHash is SHA-256 over the concatenated binary piece hashes;
 	// two manifests with the same root describe identical content.
 	RootHash string `json:"root_hash"`
@@ -77,8 +92,28 @@ func Build(path string, pieceSize int64) (*Manifest, error) {
 	return m, nil
 }
 
+// IsMultiFile reports whether this manifest describes a directory tree.
+func (m *Manifest) IsMultiFile() bool { return len(m.Files) > 0 }
+
 func (m *Manifest) computeRoot() string {
 	h := sha256.New()
+	if m.IsMultiFile() {
+		// Bind the file table into the root: renaming, resizing or
+		// reordering a file must yield a different swarm identity,
+		// even when the concatenated bytes are unchanged. Single-file
+		// manifests keep the original root so old manifests still load.
+		h.Write([]byte("p2p-share/multi-file/v1\x00"))
+		var num [8]byte
+		for _, f := range m.Files {
+			binary.BigEndian.PutUint64(num[:], uint64(len(f.Path)))
+			h.Write(num[:])
+			h.Write([]byte(f.Path))
+			binary.BigEndian.PutUint64(num[:], uint64(f.Size))
+			h.Write(num[:])
+			binary.BigEndian.PutUint64(num[:], uint64(f.Offset))
+			h.Write(num[:])
+		}
+	}
 	for _, p := range m.Pieces {
 		raw, _ := hex.DecodeString(p.SHA256)
 		h.Write(raw)
@@ -91,6 +126,9 @@ func (m *Manifest) computeRoot() string {
 func (m *Manifest) Validate() error {
 	if m.PieceSize <= 0 {
 		return errors.New("piece_size must be positive")
+	}
+	if err := m.validateFiles(); err != nil {
+		return err
 	}
 	var total int64
 	for i, p := range m.Pieces {
@@ -116,6 +154,51 @@ func (m *Manifest) Validate() error {
 	}
 	if m.computeRoot() != m.RootHash {
 		return errors.New("root hash mismatch")
+	}
+	return nil
+}
+
+// SafeRelPath reports whether p is a safe slash-separated relative
+// path for a file inside a shared tree: no absolute paths, no ".."
+// or "." segments, no empty segments, no backslashes or NUL. A
+// manifest is untrusted input, so this is the gate that stops a
+// crafted manifest writing outside the download directory.
+func SafeRelPath(p string) bool {
+	if p == "" || strings.ContainsAny(p, "\\\x00") || path.IsAbs(p) {
+		return false
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return path.Clean(p) == p
+}
+
+func (m *Manifest) validateFiles() error {
+	if !m.IsMultiFile() {
+		return nil
+	}
+	seen := make(map[string]bool, len(m.Files))
+	var offset int64
+	for i, f := range m.Files {
+		if !SafeRelPath(f.Path) {
+			return fmt.Errorf("file %d has unsafe path %q", i, f.Path)
+		}
+		if seen[f.Path] {
+			return fmt.Errorf("duplicate file path %q", f.Path)
+		}
+		seen[f.Path] = true
+		if f.Size < 0 {
+			return fmt.Errorf("file %q has negative size", f.Path)
+		}
+		if f.Offset != offset {
+			return fmt.Errorf("file %q has offset %d, want %d", f.Path, f.Offset, offset)
+		}
+		offset += f.Size
+	}
+	if offset != m.Size {
+		return fmt.Errorf("files sum to %d, size is %d", offset, m.Size)
 	}
 	return nil
 }

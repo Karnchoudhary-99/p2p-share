@@ -144,6 +144,14 @@ func (c *Conn) SendPiece(index int, data []byte) error {
 	}
 	return c.Send(msg)
 }
+func (c *Conn) SendMetadataRequest() error { return c.Send(NewMetadataRequest()) }
+func (c *Conn) SendMetadata(manifestJSON []byte) error {
+	msg, err := NewMetadata(manifestJSON)
+	if err != nil {
+		return err
+	}
+	return c.Send(msg)
+}
 func (c *Conn) SendInterested() error    { return c.Send(NewInterested()) }
 func (c *Conn) SendNotInterested() error { return c.Send(NewNotInterested()) }
 func (c *Conn) SendChoke() error         { return c.Send(NewChoke()) }

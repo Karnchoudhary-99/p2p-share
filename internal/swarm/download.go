@@ -23,6 +23,26 @@ type DownloadOptions struct {
 	// Without it, one stalled peer holding the last missing piece
 	// would block the download forever. Default 2 minutes.
 	PeerTimeout time.Duration
+	// RequestTimeout is how long one piece request may go
+	// unanswered before the piece is freed for another peer to
+	// fetch, even though the slow peer is still connected and
+	// talking. The original request is not cancelled at that
+	// point — if the slow peer does deliver, the piece is accepted
+	// and the duplicate request elsewhere is cancelled instead.
+	// Only if nobody delivers within a second RequestTimeout is
+	// the request cancelled and re-issued from scratch. This is
+	// what stops one slow-but-alive peer from holding the tail of
+	// a download hostage. Default 30 seconds.
+	RequestTimeout time.Duration
+	// NoEndgame disables endgame mode. With endgame on (the
+	// default), once every missing piece is already in flight
+	// somewhere, idle peers duplicate-request the remaining pieces
+	// instead of sitting out the tail; the first copy to arrive
+	// wins and the other requests are cancelled. That trades a
+	// little duplicate traffic at the very end for not waiting on
+	// the single slowest peer. Set this to save that traffic on
+	// metered links.
+	NoEndgame bool
 	// OnProgress, if set, is called after each newly stored piece
 	// with the held and total piece counts. It is called from peer
 	// goroutines and must be safe for concurrent use.
@@ -36,6 +56,9 @@ func (o DownloadOptions) withDefaults() DownloadOptions {
 	if o.PeerTimeout <= 0 {
 		o.PeerTimeout = 2 * time.Minute
 	}
+	if o.RequestTimeout <= 0 {
+		o.RequestTimeout = 30 * time.Second
+	}
 	return o
 }
 
@@ -47,9 +70,13 @@ type download struct {
 	node *Node
 	opts DownloadOptions
 
-	mu       sync.Mutex
-	picker   *Picker
-	inflight map[int]*dlPeer
+	mu     sync.Mutex
+	picker *Picker
+	// inflight maps a piece to the peers with an active (not yet
+	// timed-out) request for it and when each request was sent.
+	// Normally one peer per piece; endgame mode deliberately
+	// allows several, first arrival wins.
+	inflight map[int]map[*dlPeer]time.Time
 	peers    map[*dlPeer]struct{}
 	done     chan struct{}
 	doneOnce sync.Once
@@ -61,7 +88,16 @@ type dlPeer struct {
 	conn    *peer.Conn
 	session *peer.Session
 	claimed []bool // pieces this peer says it holds (for availability)
-	mine    map[int]bool
+	// mine is every piece with an outstanding request to this
+	// peer, active or timed-out-but-not-yet-cancelled. It caps
+	// the pipeline: a peer that stopped answering keeps its slots
+	// occupied, so it is not fed fresh work it will also sit on.
+	mine map[int]bool
+	// abandoned marks mine entries whose request timed out, with
+	// when. The piece is free for other peers, but this peer may
+	// still deliver it; the mark is cleared by arrival, choke,
+	// disconnect, or a second timeout that cancels the request.
+	abandoned map[int]time.Time
 	// wake nudges the peer's loop to refill its request pipeline when
 	// pieces are freed elsewhere (another peer choked, dropped, or
 	// disconnected). Without it, a peer that went idle because every
@@ -79,10 +115,13 @@ func (d *download) signalDone() { d.doneOnce.Do(func() { close(d.done) }) }
 // dialled peers for pieces we hold are served along the way — a
 // leecher uploads what it has, like any swarm member.
 //
-// A piece is requested from at most one peer at a time. A peer that
-// disconnects, stalls past PeerTimeout, or sends a corrupt piece is
-// dropped and its in-flight pieces return to the pool for the
-// remaining peers. Download returns an error if every peer is gone
+// A piece is requested from at most one peer at a time, except in
+// endgame (see DownloadOptions.NoEndgame), where the last missing
+// pieces are duplicate-requested and the first arrival wins. A
+// request unanswered for RequestTimeout frees its piece for another
+// peer without dropping the slow one. A peer that disconnects,
+// stalls past PeerTimeout, or sends a corrupt piece is dropped and
+// its in-flight pieces return to the pool for the remaining peers. Download returns an error if every peer is gone
 // before completion, or ctx.Err() if ctx is cancelled. Pieces stored
 // before a failure stay stored, so calling Download again resumes.
 //
@@ -107,7 +146,7 @@ func (n *Node) Download(ctx context.Context, addrs []string, opts DownloadOption
 		node:     n,
 		opts:     opts,
 		picker:   NewPicker(len(n.m.Pieces)),
-		inflight: make(map[int]*dlPeer),
+		inflight: make(map[int]map[*dlPeer]time.Time),
 		peers:    make(map[*dlPeer]struct{}),
 		done:     make(chan struct{}),
 	}
@@ -183,11 +222,12 @@ func (d *download) runPeer(ctx context.Context, addr string) error {
 	defer n.unregister(c)
 
 	p := &dlPeer{
-		conn:    c,
-		session: peer.NewSession(len(n.m.Pieces)),
-		claimed: make([]bool, len(n.m.Pieces)),
-		mine:    make(map[int]bool),
-		wake:    make(chan struct{}, 1),
+		conn:      c,
+		session:   peer.NewSession(len(n.m.Pieces)),
+		claimed:   make([]bool, len(n.m.Pieces)),
+		mine:      make(map[int]bool),
+		abandoned: make(map[int]time.Time),
+		wake:      make(chan struct{}, 1),
 	}
 	d.mu.Lock()
 	d.peers[p] = struct{}{}
@@ -316,12 +356,7 @@ func (d *download) handle(p *dlPeer, msg *peer.Message) error {
 		// A choke drops our pending requests on that peer; free the
 		// pieces so other peers can be asked for them.
 		d.mu.Lock()
-		for i := range p.mine {
-			if d.inflight[i] == p {
-				delete(d.inflight, i)
-			}
-		}
-		clear(p.mine)
+		d.forgetPeerRequestsLocked(p)
 		d.mu.Unlock()
 		d.notifyOthers(p)
 		return nil
@@ -348,10 +383,16 @@ func (d *download) handle(p *dlPeer, msg *peer.Message) error {
 			return fmt.Errorf("reject piece %d from %s: %w", index, p.conn.RemoteAddr(), err)
 		}
 		n.recordDownload(p.conn, len(data))
-		d.mu.Lock()
-		delete(d.inflight, index)
-		delete(p.mine, index)
-		d.mu.Unlock()
+		losers := d.settlePiece(index, p)
+		for _, q := range losers {
+			// First copy won; withdraw the duplicate requests.
+			// A failed cancel only means that peer is already
+			// going away — its copy, if it still arrives, is
+			// discarded as a duplicate.
+			if err := q.conn.SendCancel(index); err == nil {
+				n.recordCancelSent()
+			}
+		}
 		if !had {
 			n.broadcastHave(index, p.conn)
 			n.notifyAcquired()
@@ -398,36 +439,135 @@ func (d *download) refill(p *dlPeer) error {
 	if p.session.RemoteChoking {
 		return nil
 	}
-	candidates := p.session.Candidates(n.st.Missing())
+	missing := n.st.Missing()
+	candidates := p.session.Candidates(missing)
+	enteredEndgame := false
 	for {
 		d.mu.Lock()
 		if len(p.mine) >= d.opts.MaxInFlightPerPeer {
 			d.mu.Unlock()
-			return nil
+			break
 		}
-		exclude := make(map[int]bool, len(d.inflight))
-		for i := range d.inflight {
+		// Endgame: every missing piece is already in flight
+		// somewhere, so an idle pipeline can only help by
+		// duplicating a request. Outside endgame a piece is
+		// requested from one peer at a time. Either way this
+		// peer never duplicates its own outstanding request.
+		endgame := !d.opts.NoEndgame && d.allInFlightLocked(missing)
+		exclude := make(map[int]bool, len(p.mine)+len(d.inflight))
+		for i := range p.mine {
 			exclude[i] = true
+		}
+		if !endgame {
+			for i := range d.inflight {
+				exclude[i] = true
+			}
 		}
 		index, ok := d.picker.Pick(candidates, exclude)
 		if !ok {
 			d.mu.Unlock()
-			return nil
+			break
 		}
-		d.inflight[index] = p
-		p.mine[index] = true
+		duplicate := len(d.inflight[index]) > 0
+		d.claimLocked(p, index, time.Now())
+		if duplicate {
+			n.recordEndgameDuplicate()
+		}
+		if !d.opts.NoEndgame && d.allInFlightLocked(missing) {
+			enteredEndgame = true
+		}
 		d.mu.Unlock()
 
 		if err := p.conn.SendRequest(index); err != nil {
 			d.mu.Lock()
-			if d.inflight[index] == p {
-				delete(d.inflight, index)
-			}
-			delete(p.mine, index)
+			d.unclaimLocked(p, index)
 			d.mu.Unlock()
 			return err
 		}
 	}
+	if enteredEndgame {
+		// The tail is now fully in flight; idle peers should
+		// start duplicating instead of waiting to be woken by
+		// an arrival that may be the slow one.
+		d.notifyOthers(p)
+	}
+	return nil
+}
+
+// allInFlightLocked reports whether every missing piece has at
+// least one active request outstanding — the endgame condition.
+// Caller holds d.mu.
+func (d *download) allInFlightLocked(missing []int) bool {
+	if len(missing) == 0 {
+		return false
+	}
+	for _, i := range missing {
+		if len(d.inflight[i]) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// claimLocked records an active request for index from p sent at
+// now. Caller holds d.mu.
+func (d *download) claimLocked(p *dlPeer, index int, now time.Time) {
+	holders := d.inflight[index]
+	if holders == nil {
+		holders = make(map[*dlPeer]time.Time)
+		d.inflight[index] = holders
+	}
+	holders[p] = now
+	p.mine[index] = true
+	delete(p.abandoned, index)
+}
+
+// unclaimLocked drops p's active request for index, if any, and
+// frees its pipeline slot. Caller holds d.mu.
+func (d *download) unclaimLocked(p *dlPeer, index int) {
+	if holders := d.inflight[index]; holders != nil {
+		delete(holders, p)
+		if len(holders) == 0 {
+			delete(d.inflight, index)
+		}
+	}
+	delete(p.mine, index)
+	delete(p.abandoned, index)
+}
+
+// forgetPeerRequestsLocked drops every outstanding request to p —
+// the peer choked us or is leaving, so its pieces return to the
+// pool. Caller holds d.mu.
+func (d *download) forgetPeerRequestsLocked(p *dlPeer) {
+	for i := range p.mine {
+		if holders := d.inflight[i]; holders != nil {
+			delete(holders, p)
+			if len(holders) == 0 {
+				delete(d.inflight, i)
+			}
+		}
+	}
+	clear(p.mine)
+	clear(p.abandoned)
+}
+
+// settlePiece records that piece index has arrived from winner and
+// returns the other peers still holding an outstanding request for
+// it, whose requests the caller should cancel. A duplicate arrival
+// (the piece was already settled) returns no losers.
+func (d *download) settlePiece(index int, winner *dlPeer) []*dlPeer {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var losers []*dlPeer
+	for q := range d.peers {
+		if q != winner && q.mine[index] {
+			losers = append(losers, q)
+		}
+		delete(q.mine, index)
+		delete(q.abandoned, index)
+	}
+	delete(d.inflight, index)
+	return losers
 }
 
 // releasePeer returns a departing peer's in-flight pieces to the pool
@@ -436,12 +576,7 @@ func (d *download) refill(p *dlPeer) error {
 func (d *download) releasePeer(p *dlPeer) {
 	d.mu.Lock()
 	delete(d.peers, p)
-	for i := range p.mine {
-		if d.inflight[i] == p {
-			delete(d.inflight, i)
-		}
-	}
-	clear(p.mine)
+	d.forgetPeerRequestsLocked(p)
 	for i, claimed := range p.claimed {
 		if claimed {
 			d.picker.Forget(i)

@@ -44,6 +44,13 @@ type Node struct {
 	// finished download can still report what it cost.
 	totalUp   int64
 	totalDown int64
+	// Download-scheduling counters (see DownloadOptions):
+	// requests that timed out and freed their piece, endgame
+	// duplicate requests issued, and cancels sent to withdraw
+	// requests that lost the race or were re-issued.
+	requestsTimedOut  int64
+	endgameDuplicates int64
+	cancelsSent       int64
 
 	choker *choker
 	// chokeRefs counts the Serve/Download/HandleConn calls keeping
@@ -133,7 +140,14 @@ type PeerStats struct {
 type Stats struct {
 	Uploaded   int64
 	Downloaded int64
-	Peers      []PeerStats
+	// RequestsTimedOut counts piece requests freed by
+	// RequestTimeout, EndgameDuplicates duplicate requests issued
+	// in endgame mode, CancelsSent cancel messages withdrawing
+	// requests that lost the endgame race or were re-issued.
+	RequestsTimedOut  int64
+	EndgameDuplicates int64
+	CancelsSent       int64
+	Peers             []PeerStats
 }
 
 // Stats snapshots transfer totals and per-peer state.
@@ -141,7 +155,10 @@ func (n *Node) Stats() Stats {
 	now := time.Now()
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	s := Stats{Uploaded: n.totalUp, Downloaded: n.totalDown}
+	s := Stats{Uploaded: n.totalUp, Downloaded: n.totalDown,
+		RequestsTimedOut:  n.requestsTimedOut,
+		EndgameDuplicates: n.endgameDuplicates,
+		CancelsSent:       n.cancelsSent}
 	for c, st := range n.peers {
 		s.Peers = append(s.Peers, PeerStats{
 			Addr:       c.RemoteAddr().String(),
@@ -208,6 +225,24 @@ func (n *Node) recordDownload(c *peer.Conn, bytes int) {
 	if st, ok := n.peers[c]; ok {
 		st.transfer.down.add(time.Now(), int64(bytes))
 	}
+}
+
+func (n *Node) recordRequestTimeout() {
+	n.mu.Lock()
+	n.requestsTimedOut++
+	n.mu.Unlock()
+}
+
+func (n *Node) recordEndgameDuplicate() {
+	n.mu.Lock()
+	n.endgameDuplicates++
+	n.mu.Unlock()
+}
+
+func (n *Node) recordCancelSent() {
+	n.mu.Lock()
+	n.cancelsSent++
+	n.mu.Unlock()
 }
 
 // rechoke re-ranks interested peers and sends choke/unchoke for

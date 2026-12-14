@@ -4,6 +4,7 @@
 package manifest
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -231,9 +232,50 @@ func Load(path string) (*Manifest, error) {
 	if err != nil {
 		return nil, err
 	}
-	var m Manifest
-	if err := json.Unmarshal(data, &m); err != nil {
+	return Decode(data)
+}
+
+// MaxEncodedSize caps a manifest received over the wire. Piece
+// hashes dominate the size (~120 bytes of JSON per piece), so 16 MiB
+// covers well over 100k pieces — far past any swarm this serves —
+// while keeping a hostile peer from making us buffer unbounded JSON.
+// It matches the wire protocol's payload cap, so a manifest that
+// fits in one metadata message always decodes.
+const MaxEncodedSize = 16 << 20
+
+// Encode serialises the manifest as compact JSON for the wire. The
+// manifest is validated first: a node must never serve metadata its
+// own loader would reject.
+func (m *Manifest) Encode() ([]byte, error) {
+	if err := m.Validate(); err != nil {
 		return nil, err
+	}
+	data, err := json.Marshal(m)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > MaxEncodedSize {
+		return nil, fmt.Errorf("encoded manifest is %d bytes, max %d", len(data), MaxEncodedSize)
+	}
+	return data, nil
+}
+
+// Decode parses and validates a manifest from JSON bytes — from a
+// file (Load) or from a peer answering a metadata request. Trailing
+// data after the JSON value is rejected, and the result is fully
+// validated (piece table, file table, root hash), so callers only
+// need to check the root hash is the swarm they asked for.
+func Decode(data []byte) (*Manifest, error) {
+	if len(data) > MaxEncodedSize {
+		return nil, fmt.Errorf("encoded manifest is %d bytes, max %d", len(data), MaxEncodedSize)
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	var m Manifest
+	if err := dec.Decode(&m); err != nil {
+		return nil, err
+	}
+	if dec.More() {
+		return nil, errors.New("trailing data after manifest JSON")
 	}
 	if err := m.Validate(); err != nil {
 		return nil, err

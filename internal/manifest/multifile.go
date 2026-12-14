@@ -172,3 +172,97 @@ func (m *Manifest) FileAt(offset int64) *FileEntry {
 	}
 	return nil
 }
+
+// VerifyPath checks a local file or directory tree against the
+// manifest piece by piece, without storing anything. It is the
+// read-only twin of store.ImportPath: sizes are checked first, then
+// every piece of the concatenated stream is hash-verified, so a
+// single flipped byte anywhere in the tree is reported with its
+// piece index.
+func (m *Manifest) VerifyPath(root string) error {
+	if !m.IsMultiFile() {
+		f, err := os.Open(root)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if info.Size() != m.Size {
+			return fmt.Errorf("%s is %d bytes, manifest describes %d", root, info.Size(), m.Size)
+		}
+		for _, p := range m.Pieces {
+			buf := make([]byte, p.Length)
+			if _, err := f.ReadAt(buf, p.Offset); err != nil {
+				return fmt.Errorf("piece %d: %w", p.Index, err)
+			}
+			if !m.VerifyPiece(p.Index, buf) {
+				return fmt.Errorf("piece %d hash mismatch", p.Index)
+			}
+		}
+		return nil
+	}
+	info, err := os.Stat(root)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%s is not a directory; manifest describes %d files", root, len(m.Files))
+	}
+	handles := make([]*os.File, len(m.Files))
+	defer func() {
+		for _, f := range handles {
+			if f != nil {
+				f.Close()
+			}
+		}
+	}()
+	for i, entry := range m.Files {
+		f, err := os.Open(filepath.Join(root, filepath.FromSlash(entry.Path)))
+		if err != nil {
+			return fmt.Errorf("open %s: %w", entry.Path, err)
+		}
+		fi, err := f.Stat()
+		if err != nil {
+			f.Close()
+			return err
+		}
+		if fi.Size() != entry.Size {
+			f.Close()
+			return fmt.Errorf("%s is %d bytes, manifest describes %d", entry.Path, fi.Size(), entry.Size)
+		}
+		handles[i] = f
+	}
+	for _, p := range m.Pieces {
+		buf := make([]byte, p.Length)
+		done := 0
+		for done < len(buf) {
+			pos := p.Offset + int64(done)
+			entry := m.FileAt(pos)
+			if entry == nil {
+				return fmt.Errorf("piece %d: stream offset %d outside manifest", p.Index, pos)
+			}
+			want := int(entry.Offset + entry.Size - pos)
+			if want > len(buf)-done {
+				want = len(buf) - done
+			}
+			idx := 0
+			for j, f := range m.Files {
+				if f.Path == entry.Path {
+					idx = j
+					break
+				}
+			}
+			if _, err := handles[idx].ReadAt(buf[done:done+want], pos-entry.Offset); err != nil {
+				return fmt.Errorf("piece %d: read %s: %w", p.Index, entry.Path, err)
+			}
+			done += want
+		}
+		if !m.VerifyPiece(p.Index, buf) {
+			return fmt.Errorf("piece %d hash mismatch", p.Index)
+		}
+	}
+	return nil
+}

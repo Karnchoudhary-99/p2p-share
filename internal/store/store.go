@@ -154,10 +154,14 @@ func (s *Store) Missing() []int {
 }
 
 // Assemble writes the whole file to out once every piece is held,
-// verifying each piece as it goes.
+// verifying each piece as it goes. For a multi-file manifest out is
+// a directory and the tree is recreated under it.
 func (s *Store) Assemble(out string) error {
 	if !s.Complete() {
 		return fmt.Errorf("missing %d pieces", len(s.Missing()))
+	}
+	if s.m.IsMultiFile() {
+		return s.assembleMulti(out)
 	}
 	f, err := os.Create(out)
 	if err != nil {

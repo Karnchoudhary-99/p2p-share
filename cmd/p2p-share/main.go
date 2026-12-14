@@ -242,6 +242,8 @@ func cmdGet(args []string, out io.Writer) error {
 	output := fs.String("o", "", "output path (default the manifest's file name)")
 	dir := fs.String("dir", "", "piece store directory (default .p2p-share/<root>)")
 	trackerURL := fs.String("tracker", "", "tracker base URL to discover peers from, e.g. http://127.0.0.1:6969")
+	requestTimeout := fs.Duration("request-timeout", 30*time.Second, "free a piece for another peer after this long unanswered")
+	noEndgame := fs.Bool("no-endgame", false, "do not duplicate-request the last pieces (saves duplicate traffic)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -285,6 +287,8 @@ func cmdGet(args []string, out io.Writer) error {
 		defer stop()
 		start := time.Now()
 		err := node.Download(ctx, peers, swarm.DownloadOptions{
+			RequestTimeout: *requestTimeout,
+			NoEndgame:      *noEndgame,
 			OnProgress: func(have, total int) {
 				fmt.Fprintf(out, "\r%d/%d pieces", have, total)
 			},
@@ -302,6 +306,10 @@ func cmdGet(args []string, out io.Writer) error {
 		fmt.Fprintf(out, "transferred: downloaded %s, uploaded %s in %s (avg %s/s down)\n",
 			humanBytes(s.Downloaded), humanBytes(s.Uploaded),
 			elapsed.Round(time.Millisecond), humanBytes(int64(rate)))
+		if s.RequestsTimedOut > 0 || s.EndgameDuplicates > 0 {
+			fmt.Fprintf(out, "scheduling: %d request(s) timed out, %d endgame duplicate(s), %d cancel(s) sent\n",
+				s.RequestsTimedOut, s.EndgameDuplicates, s.CancelsSent)
+		}
 	}
 	if err := node.Store().Assemble(dest); err != nil {
 		return err

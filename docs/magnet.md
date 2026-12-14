@@ -26,11 +26,12 @@ The layout follows the BitTorrent magnet convention:
 | `dn=<name>` | optional display name — a hint, never trusted as a path |
 | `tr=<tracker-url>` | optional, repeatable; http(s), no credentials |
 | `x.pe=<host:port>` | optional, repeatable; direct peer hint |
+| `ws=<web-seed-url>` | optional, repeatable; http(s) piece source (see [web-seed.md](web-seed.md)) |
 
 Unknown parameters are ignored (other tools may add their own), but
 everything acted on is validated strictly and bounded (at most 16
-trackers, 64 peers, 256-byte name): a pasted link is untrusted
-input. Duplicate hints are deduplicated. Explicit `-peer`/`-tracker`
+trackers, 64 peers, 16 web seeds, 256-byte name): a pasted link is untrusted
+input. Duplicate hints are deduplicated. Explicit `-peer`/`-tracker`/`-webseed`
 flags merge with the link's hints, flags first.
 
 ## How `get` resolves a link

@@ -1,16 +1,18 @@
 // Package magnet encodes and parses p2p-share magnet links: a single
 // URI that names a swarm by its manifest root hash, optionally with a
-// display name, tracker URLs and direct peer addresses, so a leecher
+// display name, tracker URLs, direct peer addresses and web-seed
+// URLs, so a leecher
 // needs no manifest file out of band — it fetches the manifest itself
 // from a peer (see swarm.FetchManifest) and verifies it against the
 // root hash in the link before trusting a single piece hash in it.
 //
 // The layout follows the BitTorrent magnet convention:
 //
-//	magnet:?xt=urn:p2p-share:<root-hash-hex>&dn=<name>&tr=<tracker>&x.pe=<peer>
+//	magnet:?xt=urn:p2p-share:<root-hash-hex>&dn=<name>&tr=<tracker>&x.pe=<peer>&ws=<web-seed>
 //
 // Only xt is required. dn is a display hint, never a path to write to
-// without sanitising. tr and x.pe may repeat. Unknown parameters are
+// without sanitising. tr, x.pe and ws (the BitTorrent web-seed
+// parameter) may repeat. Unknown parameters are
 // ignored on parse (other tools may add their own), but everything
 // this package acts on is validated strictly: a magnet link is
 // untrusted input, typically pasted from somewhere else.
@@ -38,6 +40,7 @@ const (
 const (
 	MaxTrackers = 16
 	MaxPeers    = 64
+	MaxWebSeeds = 16
 	MaxNameLen  = 256
 )
 
@@ -51,6 +54,12 @@ type Link struct {
 	Trackers []string
 	// Peers are optional direct peer addresses (x.pe), host:port.
 	Peers []string
+	// WebSeeds are optional http(s) URLs (ws) hosting the piece
+	// stream, fetched by range request and hash-verified like any
+	// peer piece. Note a web seed cannot serve the manifest
+	// itself, so a magnet still needs a peer, tracker or DHT node
+	// for metadata unless the manifest is already cached.
+	WebSeeds []string
 }
 
 // IsMagnet reports whether s looks like a magnet URI at all, so the
@@ -63,10 +72,15 @@ func IsMagnet(s string) bool {
 // and peer hints. The manifest is validated first: a link must never
 // advertise a root hash the manifest itself does not match.
 func FromManifest(m *manifest.Manifest, trackers, peers []string) (*Link, error) {
+	return FromManifestWithHints(m, trackers, peers, nil)
+}
+
+// FromManifestWithHints is FromManifest plus web-seed hints.
+func FromManifestWithHints(m *manifest.Manifest, trackers, peers, webSeeds []string) (*Link, error) {
 	if err := m.Validate(); err != nil {
 		return nil, err
 	}
-	l := &Link{RootHash: m.RootHash, Name: m.Name, Trackers: trackers, Peers: peers}
+	l := &Link{RootHash: m.RootHash, Name: m.Name, Trackers: trackers, Peers: peers, WebSeeds: webSeeds}
 	if err := l.validate(); err != nil {
 		return nil, err
 	}
@@ -86,6 +100,9 @@ func (l *Link) String() string {
 	}
 	for _, pe := range l.Peers {
 		q.Add("x.pe", pe)
+	}
+	for _, ws := range l.WebSeeds {
+		q.Add("ws", ws)
 	}
 	// url.Values.Encode sorts keys; magnet readers do not care, and
 	// a stable rendering keeps links diffable and testable.
@@ -119,6 +136,7 @@ func Parse(s string) (*Link, error) {
 		Name:     q.Get("dn"),
 		Trackers: dedupe(q["tr"]),
 		Peers:    dedupe(q["x.pe"]),
+		WebSeeds: dedupe(q["ws"]),
 	}
 	if err := l.validate(); err != nil {
 		return nil, err
@@ -151,6 +169,31 @@ func (l *Link) validate() error {
 		if err := validPeer(pe); err != nil {
 			return err
 		}
+	}
+	if len(l.WebSeeds) > MaxWebSeeds {
+		return fmt.Errorf("%d web seeds, max %d", len(l.WebSeeds), MaxWebSeeds)
+	}
+	for _, ws := range l.WebSeeds {
+		if err := validWebSeed(ws); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validWebSeed mirrors webseed.New's URL rules without importing it
+// (the magnet package stays a leaf): http(s), a host, no credentials
+// (a pasted link must never carry a secret), no fragment.
+func validWebSeed(s string) error {
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("web seed %q is not an http(s) URL", s)
+	}
+	if u.User != nil {
+		return fmt.Errorf("web seed %q must not carry credentials", s)
+	}
+	if u.Fragment != "" {
+		return fmt.Errorf("web seed %q must not carry a fragment", s)
 	}
 	return nil
 }

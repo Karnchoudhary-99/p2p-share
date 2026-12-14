@@ -1,6 +1,7 @@
 package magnet
 
 import (
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -105,5 +106,34 @@ func TestFromManifest(t *testing.T) {
 	m2, _ := manifest.Build(src, 4)
 	if _, err := FromManifest(m2, nil, []string{"no-port"}); err == nil {
 		t.Fatal("bad peer hint accepted")
+	}
+}
+
+func TestWebSeedHintsRoundTrip(t *testing.T) {
+	l := &Link{RootHash: testRoot, WebSeeds: []string{
+		"https://cdn.example.com/file.bin", "http://127.0.0.1:8000/file.bin"}}
+	parsed, err := Parse(l.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed.WebSeeds) != 2 || parsed.WebSeeds[0] != "https://cdn.example.com/file.bin" {
+		t.Fatalf("web seeds = %v", parsed.WebSeeds)
+	}
+	// Duplicates dedupe; hostile hints are rejected, not dropped.
+	dup := "magnet:?xt=urn:p2p-share:" + testRoot +
+		"&ws=https%3A%2F%2Fa.example%2Ff&ws=https%3A%2F%2Fa.example%2Ff"
+	parsed, err = Parse(dup)
+	if err != nil || len(parsed.WebSeeds) != 1 {
+		t.Fatalf("dedupe: %v %v", parsed, err)
+	}
+	for _, bad := range []string{
+		"ftp://example.com/f",
+		"https://user:pass@example.com/f",
+		"https://example.com/f#frag",
+	} {
+		link := "magnet:?xt=urn:p2p-share:" + testRoot + "&ws=" + url.QueryEscape(bad)
+		if _, err := Parse(link); err == nil {
+			t.Errorf("web seed %q: expected error", bad)
+		}
 	}
 }

@@ -25,6 +25,9 @@ missing until each peer can reassemble and verify the whole file.
       (spec: [docs/download.md](docs/download.md))
 - [x] Multi-file manifests: share a whole directory tree as one
       swarm (spec: [docs/multi-file.md](docs/multi-file.md))
+- [x] Selective download: `get -only <path>` fetches just the named
+      files/directories of a tree
+      (spec: [docs/selective-download.md](docs/selective-download.md))
 - [ ] Self-review checklist + public flip
 
 ## Design notes
@@ -65,6 +68,14 @@ missing until each peer can reassemble and verify the whole file.
   piece hashes still decide what is accepted — and optional: direct
   `-peer` connections work with no tracker at all, and a tracker
   outage never stops a seeder or a download that has explicit peers.
+- A leecher need not take the whole tree
+  ([docs/selective-download.md](docs/selective-download.md)):
+  `get -only disc2 -only notes.txt` fetches only the pieces those
+  files cover — boundary pieces shared with unselected neighbours
+  whole, since pieces are the verification unit — and assembles
+  exactly the selected files. The same piece store backs selective
+  and full downloads, so widening the selection later resumes
+  instead of restarting.
 - The wire protocol ([docs/protocol.md](docs/protocol.md)) pins each
   connection to one manifest root hash in the handshake, frames every
   message with a length prefix (zero length = keep-alive), caps
@@ -93,6 +104,11 @@ go run ./cmd/p2p-share manifest -o album.manifest.json ./album
 go run ./cmd/p2p-share seed -addr 127.0.0.1:6881 album.manifest.json ./album
 go run ./cmd/p2p-share get -peer 127.0.0.1:6881 -o ./album-copy album.manifest.json
 
+# Or fetch just part of a tree (repeatable; directories select all
+# files under them; `show` lists each file's piece range):
+go run ./cmd/p2p-share get -peer 127.0.0.1:6881 -only disc2 -o ./album-part album.manifest.json
+
 # Full end-to-end demo (builds, seeds, downloads, verifies):
 bash examples/demo.sh
+bash examples/demo-selective.sh
 ```

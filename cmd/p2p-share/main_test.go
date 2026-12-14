@@ -305,3 +305,90 @@ func TestTrackerRejectsIntervalAboveTTL(t *testing.T) {
 		t.Fatal("tracker accepted interval >= ttl")
 	}
 }
+
+func TestMultiFileManifestSeedGetFlow(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "album")
+	files := map[string][]byte{
+		"notes.txt":   bytes.Repeat([]byte("liner notes\n"), 40),
+		"disc1/a.bin": bytes.Repeat([]byte{1, 2, 3, 4}, 200),
+		"disc2/b.bin": bytes.Repeat([]byte{9, 9}, 150),
+		"empty.txt":   {},
+	}
+	for rel, data := range files {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		if err := os.WriteFile(p, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	man := filepath.Join(dir, "album.manifest.json")
+	var out bytes.Buffer
+	if err := run([]string{"manifest", "-piece-size", "128", "-o", man, root}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "4 files") {
+		t.Fatalf("manifest output %q", out.String())
+	}
+	out.Reset()
+	if err := run([]string{"show", man}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "files: 4") || !strings.Contains(out.String(), "disc1/a.bin") {
+		t.Fatalf("show output %q", out.String())
+	}
+	out.Reset()
+	if err := run([]string{"verify", man, root}, &out); err != nil {
+		t.Fatalf("verify tree: %v", err)
+	}
+
+	m, err := manifest.Load(man)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedStore, err := store.Open(filepath.Join(dir, "seed-pieces"), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seedStore.ImportPath(root); err != nil {
+		t.Fatal(err)
+	}
+	seeder, err := swarm.New(m, seedStore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = seeder.Serve(ctx, ln) }()
+
+	dest := filepath.Join(dir, "downloaded-album")
+	out.Reset()
+	if err := run([]string{"get", "-peer", ln.Addr().String(), "-dir", filepath.Join(dir, "get-pieces"), "-o", dest, man}, &out); err != nil {
+		t.Fatalf("get tree: %v (output %q)", err, out.String())
+	}
+	if !strings.Contains(out.String(), "4 files") {
+		t.Fatalf("get output %q", out.String())
+	}
+	for rel, want := range files {
+		got, err := os.ReadFile(filepath.Join(dest, filepath.FromSlash(rel)))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Errorf("%s differs: %v", rel, err)
+		}
+	}
+	// One flipped byte in the source tree: verify must fail.
+	p := filepath.Join(root, "disc2", "b.bin")
+	raw, _ := os.ReadFile(p)
+	raw[0] ^= 0xff
+	os.WriteFile(p, raw, 0o644)
+	if err := run([]string{"verify", man, root}, &out); err == nil {
+		t.Fatal("corrupt tree verified")
+	}
+	// Seeding a tree that does not match fails before listening.
+	if err := run([]string{"seed", "-dir", filepath.Join(dir, "bad-pieces"), man, root}, &out); err == nil {
+		t.Fatal("seed accepted a corrupt tree")
+	}
+}

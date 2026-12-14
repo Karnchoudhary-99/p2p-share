@@ -21,6 +21,13 @@ const (
 	MsgRequest       MessageType = 6 // please send this piece (payload: index)
 	MsgPiece         MessageType = 7 // here is a piece (payload: index + data)
 	MsgCancel        MessageType = 8 // no longer need a requested piece (payload: index)
+	// Types 9-10 are p2p-share extensions (BitTorrent carries
+	// metadata in its extension protocol instead). They let a
+	// leecher that only has a magnet link fetch the manifest from
+	// a peer; the root hash in the handshake pins which manifest
+	// is acceptable, so the answer is self-verifying.
+	MsgMetadataRequest MessageType = 9  // please send the manifest (no payload)
+	MsgMetadata        MessageType = 10 // here is the manifest (payload: manifest JSON)
 )
 
 // String names the message type for logs.
@@ -44,13 +51,17 @@ func (t MessageType) String() string {
 		return "piece"
 	case MsgCancel:
 		return "cancel"
+	case MsgMetadataRequest:
+		return "metadata-request"
+	case MsgMetadata:
+		return "metadata"
 	default:
 		return fmt.Sprintf("unknown(%d)", byte(t))
 	}
 }
 
 // valid reports whether t is a message type this protocol defines.
-func (t MessageType) valid() bool { return t <= MsgCancel }
+func (t MessageType) valid() bool { return t <= MsgMetadata }
 
 // MaxPayloadSize caps one message's payload. The cap is a memory-safety
 // bound checked before allocating: a hostile or buggy peer announcing a

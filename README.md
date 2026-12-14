@@ -28,6 +28,9 @@ missing until each peer can reassemble and verify the whole file.
 - [x] Selective download: `get -only <path>` fetches just the named
       files/directories of a tree
       (spec: [docs/selective-download.md](docs/selective-download.md))
+- [x] Magnet links: share one URI instead of the manifest file; the
+      leecher fetches the manifest from a peer and verifies it
+      against the link's root hash (spec: [docs/magnet.md](docs/magnet.md))
 - [ ] Self-review checklist + public flip
 
 ## Design notes
@@ -35,6 +38,11 @@ missing until each peer can reassemble and verify the whole file.
 - A manifest is the only thing a leecher must obtain out of band; piece
   hashes inside it make every transfer self-verifying, so a corrupt or
   malicious piece is detected and discarded, never written to the output.
+  A magnet link ([docs/magnet.md](docs/magnet.md)) shrinks that to one
+  URI naming the root hash (plus optional tracker/peer hints): the
+  leecher fetches the manifest from a peer, accepts it only if it
+  validates and hashes to the link's root — substitution is impossible
+  — and caches it in the piece store, so resuming needs no network.
 - A directory shares as one swarm ([docs/multi-file.md](docs/multi-file.md)):
   the manifest lists every file, pieces are cut from the concatenated
   stream (a piece may span two files), and the root hash binds the
@@ -108,7 +116,13 @@ go run ./cmd/p2p-share get -peer 127.0.0.1:6881 -o ./album-copy album.manifest.j
 # files under them; `show` lists each file's piece range):
 go run ./cmd/p2p-share get -peer 127.0.0.1:6881 -only disc2 -o ./album-part album.manifest.json
 
+# Or share a magnet link instead of the manifest file — the leecher
+# fetches the manifest from a peer, verified against the link:
+go run ./cmd/p2p-share magnet -peer 127.0.0.1:6881 examples/hello.manifest.json
+go run ./cmd/p2p-share get -o hello-copy.txt 'magnet:?xt=urn:p2p-share:<root>&x.pe=127.0.0.1:6881'
+
 # Full end-to-end demo (builds, seeds, downloads, verifies):
 bash examples/demo.sh
 bash examples/demo-selective.sh
+bash examples/demo-magnet.sh
 ```

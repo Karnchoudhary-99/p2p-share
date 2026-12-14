@@ -28,6 +28,11 @@ const HandshakeTimeout = 10 * time.Second
 // free to reap the idle connection in the meantime.
 const DefaultKeepAliveInterval = 30 * time.Second
 
+// maxMetadataPerConn bounds manifest servings on one connection.
+// One is the honest case (a magnet leecher fetching metadata once);
+// a small allowance covers a client retrying after a garbled read.
+const maxMetadataPerConn = 4
+
 // Node is one participant in one swarm: a manifest, the store of
 // pieces held for it, and the set of live peer connections. The same
 // Node both serves pieces to peers that connect to it (Serve /
@@ -46,6 +51,10 @@ type Node struct {
 	st   *store.Store
 	id   peer.PeerID
 	root [peer.RootHashLength]byte
+	// manifestJSON is the encoded manifest served to peers that
+	// only have a magnet link (metadata request). Encoded once:
+	// the manifest never changes for a node's lifetime.
+	manifestJSON []byte
 
 	mu    sync.Mutex
 	peers map[*peer.Conn]*connState
@@ -106,7 +115,11 @@ func New(m *manifest.Manifest, st *store.Store) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Node{m: m, st: st, id: id, root: root,
+	manifestJSON, err := m.Encode()
+	if err != nil {
+		return nil, err
+	}
+	return &Node{m: m, st: st, id: id, root: root, manifestJSON: manifestJSON,
 		peers:             make(map[*peer.Conn]*connState),
 		keepAliveInterval: DefaultKeepAliveInterval,
 		choker:            newChoker(ChokeConfig{}),
@@ -441,6 +454,7 @@ func (n *Node) HandleConn(ctx context.Context, raw net.Conn) error {
 	}
 
 	session := peer.NewSession(len(n.m.Pieces))
+	metadataServed := 0
 	for {
 		msg, err := c.Recv()
 		if err != nil {
@@ -474,6 +488,24 @@ func (n *Node) HandleConn(ctx context.Context, raw net.Conn) error {
 			if err := n.acceptPiece(c, index, data); err != nil {
 				return err
 			}
+		case peer.MsgMetadataRequest:
+			// A magnet-link leecher needs the manifest before it
+			// can ask for pieces, so this is served regardless of
+			// choke state — but only a few times per connection:
+			// the manifest is the largest thing we send unsolicited
+			// by piece accounting, and re-asking in a loop is an
+			// amplification trick, not a download.
+			if err := msg.CheckNoPayload(); err != nil {
+				return err
+			}
+			metadataServed++
+			if metadataServed > maxMetadataPerConn {
+				return fmt.Errorf("peer %s exceeded %d metadata requests", c.RemoteAddr(), maxMetadataPerConn)
+			}
+			if err := c.SendMetadata(n.manifestJSON); err != nil {
+				return err
+			}
+			n.recordUpload(c, len(n.manifestJSON))
 		case peer.MsgCancel:
 			// Requests are served synchronously in this loop, so by
 			// the time a cancel arrives the piece is already sent

@@ -132,11 +132,43 @@ func (m *Message) Bitfield(numPieces int) ([]byte, error) {
 	return append([]byte(nil), m.Payload...), nil
 }
 
+// NewMetadataRequest asks the receiver to send the swarm's manifest.
+// It carries no payload: the handshake already pinned the root hash,
+// so there is exactly one manifest the receiver may answer with.
+func NewMetadataRequest() *Message { return &Message{Type: MsgMetadataRequest} }
+
+// NewMetadata carries the manifest JSON answering a metadata
+// request. The bytes are copied. Whether the manifest is the one
+// the requester asked for — root hash, piece table, file table —
+// is the receiver's check (manifest.Decode plus a root comparison);
+// this only enforces the wire shape.
+func NewMetadata(manifestJSON []byte) (*Message, error) {
+	if len(manifestJSON) == 0 {
+		return nil, fmt.Errorf("%w: metadata payload is empty", ErrMalformedPayload)
+	}
+	if len(manifestJSON) > MaxPayloadSize {
+		return nil, fmt.Errorf("%w: metadata is %d bytes", ErrMessageTooLarge, len(manifestJSON))
+	}
+	return &Message{Type: MsgMetadata, Payload: append([]byte(nil), manifestJSON...)}, nil
+}
+
+// Metadata parses a metadata message, returning a copy of the
+// manifest JSON the caller may retain and decode.
+func (m *Message) Metadata() ([]byte, error) {
+	if m.Type != MsgMetadata {
+		return nil, fmt.Errorf("%w: %s is not metadata", ErrMalformedPayload, m.Type)
+	}
+	if len(m.Payload) == 0 {
+		return nil, fmt.Errorf("%w: metadata payload is empty", ErrMalformedPayload)
+	}
+	return append([]byte(nil), m.Payload...), nil
+}
+
 // CheckNoPayload validates that a choke/unchoke/interested-style
 // message really carries no payload, per the protocol layout.
 func (m *Message) CheckNoPayload() error {
 	switch m.Type {
-	case MsgChoke, MsgUnchoke, MsgInterested, MsgNotInterested:
+	case MsgChoke, MsgUnchoke, MsgInterested, MsgNotInterested, MsgMetadataRequest:
 	default:
 		return fmt.Errorf("%w: %s is not a stateless message", ErrMalformedPayload, m.Type)
 	}

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/Karnchoudhary-99/p2p-share/internal/magnet"
 	"github.com/Karnchoudhary-99/p2p-share/internal/manifest"
 	"github.com/Karnchoudhary-99/p2p-share/internal/store"
 	"github.com/Karnchoudhary-99/p2p-share/internal/swarm"
@@ -28,7 +29,7 @@ func main() {
 
 func run(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: p2p-share <manifest|show|verify|seed|get|tracker> ...")
+		return fmt.Errorf("usage: p2p-share <manifest|show|verify|seed|get|tracker|magnet> ...")
 	}
 	switch args[0] {
 	case "manifest":
@@ -43,6 +44,8 @@ func run(args []string, out io.Writer) error {
 		return cmdGet(args[1:], out)
 	case "tracker":
 		return cmdTracker(args[1:], out)
+	case "magnet":
+		return cmdMagnet(args[1:], out)
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}
@@ -78,6 +81,37 @@ func cmdManifest(args []string, out io.Writer) error {
 		fmt.Fprintf(out, "%s: %d bytes, %d pieces of %d, root %s\nmanifest written to %s\n",
 			m.Name, m.Size, len(m.Pieces), m.PieceSize, m.RootHash, dest)
 	}
+	if link, err := magnet.FromManifest(m, nil, nil); err == nil {
+		fmt.Fprintf(out, "magnet: %s\n", link)
+	}
+	return nil
+}
+
+// magnet [-tracker url ...] [-peer host:port ...] <manifest.json>
+// prints the shareable magnet link for a manifest. Tracker and peer
+// hints ride along in the link so whoever receives it can find the
+// swarm — and fetch the manifest itself from a peer — with nothing
+// else out of band.
+func cmdMagnet(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("magnet", flag.ContinueOnError)
+	var trackers, peers repeatFlag
+	fs.Var(&trackers, "tracker", "tracker base URL to embed as a hint (repeatable)")
+	fs.Var(&peers, "peer", "peer address host:port to embed as a hint (repeatable)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return fmt.Errorf("usage: p2p-share magnet [-tracker url ...] [-peer host:port ...] <manifest.json>")
+	}
+	m, err := manifest.Load(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	link, err := magnet.FromManifest(m, trackers, peers)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(out, link)
 	return nil
 }
 
@@ -92,6 +126,9 @@ func cmdShow(args []string, out io.Writer) error {
 	}
 	fmt.Fprintf(out, "name: %s\nsize: %d\npiece_size: %d\npieces: %d\nroot_hash: %s\n",
 		m.Name, m.Size, m.PieceSize, len(m.Pieces), m.RootHash)
+	if link, err := magnet.FromManifest(m, nil, nil); err == nil {
+		fmt.Fprintf(out, "magnet: %s\n", link)
+	}
 	if m.IsMultiFile() {
 		fmt.Fprintf(out, "files: %d\n", len(m.Files))
 		for _, f := range m.Files {
@@ -137,6 +174,10 @@ func openNode(manifestPath, dir string) (*swarm.Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	return openNodeManifest(m, dir)
+}
+
+func openNodeManifest(m *manifest.Manifest, dir string) (*swarm.Node, error) {
 	if dir == "" {
 		dir = defaultStoreDir(m)
 	}
@@ -263,11 +304,39 @@ func cmdGet(args []string, out io.Writer) error {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url] [-only path ...] [-o out] [-dir pieces] <manifest.json>")
+		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url] [-only path ...] [-o out] [-dir pieces] <manifest.json|magnet-link>")
 	}
-	node, err := openNode(fs.Arg(0), *dir)
-	if err != nil {
-		return err
+	// Trackers to try for discovery: the flag first, then any hints
+	// embedded in a magnet link.
+	var trackers []string
+	if *trackerURL != "" {
+		trackers = append(trackers, *trackerURL)
+	}
+	peersDiscovered := false
+	var node *swarm.Node
+	if magnet.IsMagnet(fs.Arg(0)) {
+		link, err := magnet.Parse(fs.Arg(0))
+		if err != nil {
+			return err
+		}
+		peers = mergePeers(peers, link.Peers)
+		trackers = mergePeers(trackers, link.Trackers)
+		m, discovered, err := resolveMagnetManifest(out, link, peers, trackers, *dir)
+		if err != nil {
+			return err
+		}
+		peers = mergePeers(peers, discovered)
+		peersDiscovered = len(discovered) > 0
+		node, err = openNodeManifest(m, *dir)
+		if err != nil {
+			return err
+		}
+	} else {
+		var err error
+		node, err = openNode(fs.Arg(0), *dir)
+		if err != nil {
+			return err
+		}
 	}
 	m := node.Manifest()
 	// Resolve the selection before touching the network: a typo'd
@@ -300,19 +369,19 @@ func cmdGet(args []string, out io.Writer) error {
 			return fmt.Errorf("manifest name %q is not a safe output name; pass -o", m.Name)
 		}
 	}
-	if !held {
-		if *trackerURL != "" {
-			discovered, err := discoverPeers(*trackerURL, m.RootHash)
-			if err != nil {
-				if len(peers) == 0 {
-					return err
-				}
-				fmt.Fprintf(out, "tracker discovery failed (using -peer list): %v\n", err)
-			} else {
-				fmt.Fprintf(out, "tracker returned %d peer(s)\n", len(discovered))
-				peers = mergePeers(peers, discovered)
+	if !held && !peersDiscovered && len(trackers) > 0 {
+		discovered, err := discoverFromTrackers(trackers, m.RootHash)
+		if err != nil {
+			if len(peers) == 0 {
+				return err
 			}
+			fmt.Fprintf(out, "tracker discovery failed (using -peer list): %v\n", err)
+		} else {
+			fmt.Fprintf(out, "tracker returned %d peer(s)\n", len(discovered))
+			peers = mergePeers(peers, discovered)
 		}
+	}
+	if !held {
 		if len(peers) == 0 {
 			return fmt.Errorf("no peers: pass -peer or -tracker (%d pieces are missing)",
 				len(node.Store().MissingPieces(wantedOrAll(wanted, len(m.Pieces)))))
@@ -492,6 +561,68 @@ func clampInterval(seconds int) time.Duration {
 		return 5 * time.Minute
 	}
 	return d
+}
+
+// resolveMagnetManifest turns a magnet link into a validated
+// manifest. A manifest cached in the piece store by an earlier get
+// wins (resume must not need the network just to re-learn the piece
+// table); otherwise the manifest is fetched from a peer — explicit
+// or link peers first, tracker-discovered peers when the link only
+// carries trackers — and cached for next time. The fetched manifest
+// is verified against the link's root hash inside FetchManifest, so
+// no peer can substitute different content. It also returns any
+// tracker-discovered peers so the download can reuse them.
+func resolveMagnetManifest(out io.Writer, link *magnet.Link, peers, trackers []string, dir string) (*manifest.Manifest, []string, error) {
+	storeDir := dir
+	if storeDir == "" {
+		storeDir = filepath.Join(".p2p-share", link.RootHash[:12])
+	}
+	cachePath := filepath.Join(storeDir, "manifest.json")
+	if m, err := manifest.Load(cachePath); err == nil && m.RootHash == link.RootHash {
+		fmt.Fprintf(out, "using cached manifest for %s (root %s)\n", m.Name, m.RootHash)
+		return m, nil, nil
+	}
+	var discovered []string
+	if len(peers) == 0 && len(trackers) > 0 {
+		var err error
+		discovered, err = discoverFromTrackers(trackers, link.RootHash)
+		if err != nil {
+			return nil, nil, err
+		}
+		fmt.Fprintf(out, "tracker returned %d peer(s)\n", len(discovered))
+		peers = discovered
+	}
+	if len(peers) == 0 {
+		return nil, nil, fmt.Errorf("magnet link has no peers or trackers and no manifest is cached; pass -peer or -tracker")
+	}
+	fmt.Fprintf(out, "fetching manifest for root %s from %d peer(s)\n", link.RootHash, len(peers))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	m, err := swarm.FetchManifest(ctx, link.RootHash, peers, swarm.DefaultMetadataTimeout)
+	if err != nil {
+		return nil, nil, err
+	}
+	fmt.Fprintf(out, "manifest fetched: %s (%d pieces, %d bytes)\n", m.Name, len(m.Pieces), m.Size)
+	if err := os.MkdirAll(storeDir, 0o755); err == nil {
+		// Best effort: a cache write failure must not fail a
+		// download that can proceed without it.
+		_ = m.Save(cachePath)
+	}
+	return m, discovered, nil
+}
+
+// discoverFromTrackers tries each tracker in order until one
+// answers; a dead tracker must not hide a live one later in a link.
+func discoverFromTrackers(trackers []string, rootHash string) ([]string, error) {
+	var lastErr error
+	for _, tr := range trackers {
+		peers, err := discoverPeers(tr, rootHash)
+		if err == nil {
+			return peers, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
 }
 
 // discoverPeers asks a tracker which peers serve rootHash. The

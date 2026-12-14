@@ -63,7 +63,10 @@ func (m *Manifest) Select(paths []string) (*Selection, error) {
 			return nil, fmt.Errorf("no file or directory %q in manifest (see `show` for the file list)", want)
 		}
 	}
-	sel := &Selection{}
+	// Pieces starts non-nil: swarm.DownloadOptions treats a nil
+	// Wanted as "everything" and an empty one as "nothing", and a
+	// selection of empty files must mean the latter.
+	sel := &Selection{Pieces: []int{}}
 	needed := make(map[int]bool)
 	for _, f := range m.Files {
 		if !chosen[f.Path] {

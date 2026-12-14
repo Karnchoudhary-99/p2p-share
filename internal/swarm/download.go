@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"sort"
 	"sync"
 	"time"
 
@@ -43,9 +44,21 @@ type DownloadOptions struct {
 	// the single slowest peer. Set this to save that traffic on
 	// metered links.
 	NoEndgame bool
-	// OnProgress, if set, is called after each newly stored piece
-	// with the held and total piece counts. It is called from peer
-	// goroutines and must be safe for concurrent use.
+	// Wanted restricts the download to these piece indexes — a
+	// selective download of part of a multi-file manifest (see
+	// manifest.Selection). Nil means every piece; an empty (but
+	// non-nil) slice means no pieces at all, which completes
+	// immediately. Completion, interest, rarest-first picking,
+	// endgame and progress all consider only the wanted set:
+	// unwanted pieces are never requested, even though boundary
+	// pieces shared with unselected files are wanted whole.
+	// Pieces already held outside the wanted set are kept and
+	// still served to peers.
+	Wanted []int
+	// OnProgress, if set, is called after each newly stored wanted
+	// piece with the held and total wanted piece counts. It is
+	// called from peer goroutines and must be safe for concurrent
+	// use.
 	OnProgress func(have, total int)
 }
 
@@ -69,6 +82,11 @@ func (o DownloadOptions) withDefaults() DownloadOptions {
 type download struct {
 	node *Node
 	opts DownloadOptions
+	// wanted is the normalised (sorted, de-duplicated) piece set
+	// this download must end up holding; wantedSet is its lookup
+	// form. For a full download it is every piece.
+	wanted    []int
+	wantedSet map[int]bool
 
 	mu     sync.Mutex
 	picker *Picker
@@ -108,9 +126,45 @@ type dlPeer struct {
 
 func (d *download) signalDone() { d.doneOnce.Do(func() { close(d.done) }) }
 
-// Download fetches every missing piece from the peers at addrs
-// (host:port), in parallel, rarest-first, until the store is
-// complete. Pieces already held are kept (resume), verified pieces
+// missing lists wanted pieces not yet held — the download's work
+// list. Unwanted pieces never appear, so they are never requested
+// and never block completion.
+func (d *download) missing() []int { return d.node.st.MissingPieces(d.wanted) }
+
+func (d *download) complete() bool { return d.node.st.HasAll(d.wanted) }
+
+func (d *download) have() int { return len(d.wanted) - len(d.missing()) }
+
+// normaliseWanted validates a Wanted option against the manifest
+// and returns it sorted and de-duplicated. Nil expands to every
+// piece; empty stays empty.
+func normaliseWanted(total int, wanted []int) ([]int, error) {
+	if wanted == nil {
+		all := make([]int, total)
+		for i := range all {
+			all[i] = i
+		}
+		return all, nil
+	}
+	seen := make(map[int]bool, len(wanted))
+	out := make([]int, 0, len(wanted))
+	for _, i := range wanted {
+		if i < 0 || i >= total {
+			return nil, fmt.Errorf("wanted piece %d out of range (manifest has %d pieces)", i, total)
+		}
+		if !seen[i] {
+			seen[i] = true
+			out = append(out, i)
+		}
+	}
+	sort.Ints(out)
+	return out, nil
+}
+
+// Download fetches every missing wanted piece (see
+// DownloadOptions.Wanted; by default all of them) from the peers at addrs
+// (host:port), in parallel, rarest-first, until every wanted
+// piece is held. Pieces already held are kept (resume), verified pieces
 // are announced to the other peers as they land, and requests from
 // dialled peers for pieces we hold are served along the way — a
 // leecher uploads what it has, like any swarm member.
@@ -127,12 +181,16 @@ func (d *download) signalDone() { d.doneOnce.Do(func() { close(d.done) }) }
 //
 // One Download at a time per Node; Serve may run alongside it.
 func (n *Node) Download(ctx context.Context, addrs []string, opts DownloadOptions) error {
-	if n.st.Complete() {
+	wanted, err := normaliseWanted(len(n.m.Pieces), opts.Wanted)
+	if err != nil {
+		return err
+	}
+	if n.st.HasAll(wanted) {
 		return nil
 	}
 	if len(addrs) == 0 {
-		return fmt.Errorf("no peers given and %d of %d pieces are missing",
-			len(n.st.Missing()), len(n.m.Pieces))
+		return fmt.Errorf("no peers given and %d of %d wanted pieces are missing",
+			len(n.st.MissingPieces(wanted)), len(wanted))
 	}
 	opts = opts.withDefaults()
 	ctx, cancel := context.WithCancel(ctx)
@@ -142,13 +200,19 @@ func (n *Node) Download(ctx context.Context, addrs []string, opts DownloadOption
 	release := n.acquireChokeLoop()
 	defer release()
 
+	wantedSet := make(map[int]bool, len(wanted))
+	for _, i := range wanted {
+		wantedSet[i] = true
+	}
 	d := &download{
-		node:     n,
-		opts:     opts,
-		picker:   NewPicker(len(n.m.Pieces)),
-		inflight: make(map[int]map[*dlPeer]time.Time),
-		peers:    make(map[*dlPeer]struct{}),
-		done:     make(chan struct{}),
+		node:      n,
+		opts:      opts,
+		wanted:    wanted,
+		wantedSet: wantedSet,
+		picker:    NewPicker(len(n.m.Pieces)),
+		inflight:  make(map[int]map[*dlPeer]time.Time),
+		peers:     make(map[*dlPeer]struct{}),
+		done:      make(chan struct{}),
 	}
 
 	// The store can also be completed by inbound connections (Serve
@@ -160,7 +224,7 @@ func (n *Node) Download(ctx context.Context, addrs []string, opts DownloadOption
 			case <-ctx.Done():
 				return
 			case <-n.acquired:
-				if n.st.Complete() {
+				if d.complete() {
 					d.signalDone()
 					return
 				}
@@ -210,14 +274,14 @@ func (n *Node) Download(ctx context.Context, addrs []string, opts DownloadOption
 		<-peersGone
 		return nil
 	case <-peersGone:
-		if n.st.Complete() {
+		if d.complete() {
 			return nil
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("all peers disconnected with %d of %d pieces still missing",
-			len(n.st.Missing()), len(n.m.Pieces))
+		return fmt.Errorf("all peers disconnected with %d of %d wanted pieces still missing",
+			len(d.missing()), len(d.wanted))
 	case <-ctx.Done():
 		cancel()
 		<-peersGone
@@ -303,7 +367,7 @@ func (d *download) runPeer(ctx context.Context, addr string) error {
 				return err
 			}
 		}
-		if n.st.Complete() {
+		if d.complete() {
 			d.signalDone()
 			return nil
 		}
@@ -421,8 +485,8 @@ func (d *download) handle(p *dlPeer, msg *peer.Message) error {
 		if !had {
 			n.broadcastHave(index, p.conn)
 			n.notifyAcquired()
-			if d.opts.OnProgress != nil {
-				d.opts.OnProgress(n.st.Count(), len(n.m.Pieces))
+			if d.opts.OnProgress != nil && d.wantedSet[index] {
+				d.opts.OnProgress(d.have(), len(d.wanted))
 			}
 		}
 		return nil
@@ -447,7 +511,7 @@ func (d *download) handle(p *dlPeer, msg *peer.Message) error {
 // answer changes: we are interested exactly while this peer claims a
 // piece we still miss.
 func (d *download) updateInterest(p *dlPeer) error {
-	if !p.session.UpdateInterest(d.node.st.Missing()) {
+	if !p.session.UpdateInterest(d.missing()) {
 		return nil
 	}
 	if p.session.AmInterested {
@@ -464,7 +528,7 @@ func (d *download) refill(p *dlPeer) error {
 	if p.session.RemoteChoking {
 		return nil
 	}
-	missing := n.st.Missing()
+	missing := d.missing()
 	candidates := p.session.Candidates(missing)
 	enteredEndgame := false
 	for {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/Karnchoudhary-99/p2p-share/internal/peer"
 	"github.com/Karnchoudhary-99/p2p-share/internal/store"
+	"github.com/Karnchoudhary-99/p2p-share/internal/webseed"
 )
 
 // DownloadOptions tunes Download. The zero value is usable: every
@@ -55,6 +56,22 @@ type DownloadOptions struct {
 	// Pieces already held outside the wanted set are kept and
 	// still served to peers.
 	Wanted []int
+	// WebSeeds are http(s) URLs hosting the logical piece stream
+	// (see internal/webseed). Web-seed workers fetch alongside the
+	// peers, claiming only pieces no peer is already fetching, so
+	// the two sources complement rather than duplicate each other.
+	// A download with web seeds but no peers is valid: the seeds
+	// alone can complete it. Every fetched piece is hash-verified
+	// exactly like a peer's, and a seed that fails a piece is
+	// skipped for that piece (the next seed, then the peers, cover
+	// it) instead of failing the download.
+	WebSeeds []string
+	// WebSeedWorkers caps concurrent web-seed fetches across all
+	// seeds. Default 4, maximum 32.
+	WebSeedWorkers int
+	// WebSeedTimeout bounds one web-seed piece request.
+	// Default webseed.DefaultTimeout.
+	WebSeedTimeout time.Duration
 	// OnProgress, if set, is called after each newly stored wanted
 	// piece with the held and total wanted piece counts. It is
 	// called from peer goroutines and must be safe for concurrent
@@ -71,6 +88,12 @@ func (o DownloadOptions) withDefaults() DownloadOptions {
 	}
 	if o.RequestTimeout <= 0 {
 		o.RequestTimeout = 30 * time.Second
+	}
+	if o.WebSeedWorkers <= 0 {
+		o.WebSeedWorkers = 4
+	}
+	if o.WebSeedWorkers > 32 {
+		o.WebSeedWorkers = 32
 	}
 	return o
 }
@@ -96,8 +119,24 @@ type download struct {
 	// allows several, first arrival wins.
 	inflight map[int]map[*dlPeer]time.Time
 	peers    map[*dlPeer]struct{}
+	// webClaims marks pieces a web-seed worker is fetching, so
+	// peers do not duplicate them outside endgame; webFailed marks
+	// pieces every seed failed, so workers stop retrying them and
+	// leave them to the peers (or to the final error).
+	webClaims map[int]bool
+	webFailed map[int]bool
+	// changed is closed and replaced whenever the claimable set
+	// may have grown (a piece arrived, a request was freed), waking
+	// web-seed workers waiting for work.
+	changed  chan struct{}
 	done     chan struct{}
 	doneOnce sync.Once
+}
+
+// signalChangedLocked wakes web-seed workers. Caller holds d.mu.
+func (d *download) signalChangedLocked() {
+	close(d.changed)
+	d.changed = make(chan struct{})
 }
 
 // dlPeer is one dialled connection's download state, owned by its
@@ -188,11 +227,23 @@ func (n *Node) Download(ctx context.Context, addrs []string, opts DownloadOption
 	if n.st.HasAll(wanted) {
 		return nil
 	}
-	if len(addrs) == 0 {
-		return fmt.Errorf("no peers given and %d of %d wanted pieces are missing",
+	opts = opts.withDefaults()
+	seeds := make([]*webseed.Client, 0, len(opts.WebSeeds))
+	for _, raw := range opts.WebSeeds {
+		var seedOpts []webseed.Option
+		if opts.WebSeedTimeout > 0 {
+			seedOpts = append(seedOpts, webseed.WithTimeout(opts.WebSeedTimeout))
+		}
+		client, err := webseed.New(raw, n.m, seedOpts...)
+		if err != nil {
+			return err
+		}
+		seeds = append(seeds, client)
+	}
+	if len(addrs) == 0 && len(seeds) == 0 {
+		return fmt.Errorf("no peers or web seeds given and %d of %d wanted pieces are missing",
 			len(n.st.MissingPieces(wanted)), len(wanted))
 	}
-	opts = opts.withDefaults()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// Dialled peers can request pieces from us too; the choker
@@ -212,6 +263,9 @@ func (n *Node) Download(ctx context.Context, addrs []string, opts DownloadOption
 		picker:    NewPicker(len(n.m.Pieces)),
 		inflight:  make(map[int]map[*dlPeer]time.Time),
 		peers:     make(map[*dlPeer]struct{}),
+		webClaims: make(map[int]bool),
+		webFailed: make(map[int]bool),
+		changed:   make(chan struct{}),
 		done:      make(chan struct{}),
 	}
 
@@ -268,24 +322,78 @@ func (n *Node) Download(ctx context.Context, addrs []string, opts DownloadOption
 	peersGone := make(chan struct{})
 	go func() { wg.Wait(); close(peersGone) }()
 
-	select {
-	case <-d.done:
-		cancel()
-		<-peersGone
-		return nil
-	case <-peersGone:
-		if d.complete() {
-			return nil
+	webGone := make(chan struct{})
+	if len(seeds) == 0 {
+		close(webGone)
+	} else {
+		var webWG sync.WaitGroup
+		workers := opts.WebSeedWorkers
+		if workers > len(wanted) {
+			workers = len(wanted)
 		}
-		if ctx.Err() != nil {
+		for i := 0; i < workers; i++ {
+			webWG.Add(1)
+			go func(start int) {
+				defer webWG.Done()
+				d.runWebSeedWorker(ctx, seeds, start)
+			}(i)
+		}
+		go func() { webWG.Wait(); close(webGone) }()
+	}
+
+	// The download ends when it completes, when ctx is cancelled,
+	// or when every source — peers and web seeds alike — is gone
+	// with pieces still missing. One source dying never fails a
+	// download the other can still finish.
+	peersFinished, webFinished := false, false
+	for {
+		select {
+		case <-d.done:
+			cancel()
+			if peersGone != nil {
+				<-peersGone
+			}
+			if webGone != nil {
+				<-webGone
+			}
+			return nil
+		case <-peersGone:
+			peersFinished = true
+			peersGone = nil
+		case <-webGone:
+			webFinished = true
+			webGone = nil
+		case <-ctx.Done():
+			cancel()
+			if peersGone != nil {
+				<-peersGone
+			}
+			if webGone != nil {
+				<-webGone
+			}
 			return ctx.Err()
 		}
-		return fmt.Errorf("all peers disconnected with %d of %d wanted pieces still missing",
-			len(d.missing()), len(d.wanted))
-	case <-ctx.Done():
-		cancel()
-		<-peersGone
-		return ctx.Err()
+		if d.complete() {
+			cancel()
+			if peersGone != nil {
+				<-peersGone
+			}
+			if webGone != nil {
+				<-webGone
+			}
+			return nil
+		}
+		if peersFinished && webFinished {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if len(seeds) == 0 {
+				return fmt.Errorf("all peers disconnected with %d of %d wanted pieces still missing",
+					len(d.missing()), len(d.wanted))
+			}
+			return fmt.Errorf("all peers and web seeds exhausted with %d of %d wanted pieces still missing",
+				len(d.missing()), len(d.wanted))
+		}
 	}
 }
 
@@ -543,12 +651,18 @@ func (d *download) refill(p *dlPeer) error {
 		// requested from one peer at a time. Either way this
 		// peer never duplicates its own outstanding request.
 		endgame := !d.opts.NoEndgame && d.allInFlightLocked(missing)
-		exclude := make(map[int]bool, len(p.mine)+len(d.inflight))
+		exclude := make(map[int]bool, len(p.mine)+len(d.inflight)+len(d.webClaims))
 		for i := range p.mine {
 			exclude[i] = true
 		}
 		if !endgame {
 			for i := range d.inflight {
+				exclude[i] = true
+			}
+			// A web-seed worker is already fetching these; asking a
+			// peer too would duplicate the traffic. Endgame may
+			// still duplicate, first copy wins.
+			for i := range d.webClaims {
 				exclude[i] = true
 			}
 		}
@@ -628,6 +742,7 @@ func (d *download) unclaimLocked(p *dlPeer, index int) {
 // the peer choked us or is leaving, so its pieces return to the
 // pool. Caller holds d.mu.
 func (d *download) forgetPeerRequestsLocked(p *dlPeer) {
+	defer d.signalChangedLocked()
 	for i := range p.mine {
 		if holders := d.inflight[i]; holders != nil {
 			delete(holders, p)
@@ -647,6 +762,7 @@ func (d *download) forgetPeerRequestsLocked(p *dlPeer) {
 func (d *download) settlePiece(index int, winner *dlPeer) []*dlPeer {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	defer d.signalChangedLocked()
 	var losers []*dlPeer
 	for q := range d.peers {
 		if q != winner && q.mine[index] {
@@ -714,6 +830,9 @@ func (d *download) expireRequests(now time.Time) {
 	if timedOut == 0 && len(cancels) == 0 {
 		return
 	}
+	d.mu.Lock()
+	d.signalChangedLocked()
+	d.mu.Unlock()
 	for i := 0; i < timedOut; i++ {
 		d.node.recordRequestTimeout()
 	}

@@ -135,6 +135,12 @@ type download struct {
 
 // signalChangedLocked wakes web-seed workers. Caller holds d.mu.
 func (d *download) signalChangedLocked() {
+	if d.changed == nil {
+		// A download assembled by hand (tests) may not have
+		// initialised the channel; nobody can be waiting on it.
+		d.changed = make(chan struct{})
+		return
+	}
 	close(d.changed)
 	d.changed = make(chan struct{})
 }

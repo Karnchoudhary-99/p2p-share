@@ -34,6 +34,10 @@ missing until each peer can reassemble and verify the whole file.
 - [x] Trackerless discovery: Kademlia-style DHT over UDP —
       seeders announce to the nodes closest to the root hash,
       leechers look them up there (spec: [docs/dht.md](docs/dht.md))
+- [x] Web seeds: pieces range-fetched from a plain HTTP(S) server
+      alongside or instead of peers, hash-verified like any piece;
+      magnet links carry them as `ws` hints
+      (spec: [docs/web-seed.md](docs/web-seed.md))
 - [ ] Self-review checklist + public flip
 
 ## Design notes
@@ -79,6 +83,13 @@ missing until each peer can reassemble and verify the whole file.
   piece hashes still decide what is accepted — and optional: direct
   `-peer` connections work with no tracker at all, and a tracker
   outage never stops a seeder or a download that has explicit peers.
+- A swarm need not die when its seeders go offline
+  ([docs/web-seed.md](docs/web-seed.md)): `get -webseed <url>`
+  range-fetches pieces from a plain HTTP server hosting the file
+  (or the concatenated tree stream), claiming only pieces no peer
+  is fetching, so web and swarm complement each other. The seed is
+  as untrusted as a peer — every piece is hash-verified — and a
+  download can run on web seeds alone.
 - Discovery need not involve a tracker at all
   ([docs/dht.md](docs/dht.md)): `seed -dht <bootstrap>` announces
   to the DHT nodes closest to the root hash and
@@ -139,9 +150,13 @@ go run ./cmd/p2p-share dht -addr 127.0.0.1:6882
 go run ./cmd/p2p-share seed -dht 127.0.0.1:6882 examples/hello.manifest.json examples/hello.txt
 go run ./cmd/p2p-share get -dht 127.0.0.1:6882 -o hello-copy.txt examples/hello.manifest.json
 
+# Or download from a plain web server — no peers at all:
+go run ./cmd/p2p-share get -webseed https://cdn.example.com/hello.txt -o hello-copy.txt examples/hello.manifest.json
+
 # Full end-to-end demo (builds, seeds, downloads, verifies):
 bash examples/demo.sh
 bash examples/demo-selective.sh
 bash examples/demo-magnet.sh
 bash examples/demo-dht.sh
+bash examples/demo-webseed.sh
 ```

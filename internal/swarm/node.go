@@ -80,6 +80,17 @@ type Node struct {
 	// ConfigureKeepAlive.
 	keepAliveInterval time.Duration
 
+	// Peer-exchange state (see pex.go): our own advertised listen
+	// address, whether gossip is enabled, the bounded registry of
+	// known peer addresses with last-seen times, and counters.
+	advertiseAddr string
+	pexEnabled    bool
+	knownPeers    map[string]time.Time
+	pexSent       int64 // gossip messages sent
+	pexReceived   int64 // gossip messages received (valid ones)
+	pexLearned    int64 // addresses learned that were new
+	pexDialed     int64 // download dials made to gossiped addresses
+
 	// upLimit/downLimit cap sustained transfer rates; nil means
 	// unlimited. Guarded by mu; waiters snapshot the pointer so
 	// reconfiguring never disturbs a wait already in progress.
@@ -133,6 +144,8 @@ func New(m *manifest.Manifest, st *store.Store) (*Node, error) {
 	}
 	return &Node{m: m, st: st, id: id, root: root, manifestJSON: manifestJSON,
 		peers:             make(map[*peer.Conn]*connState),
+		pexEnabled:        true,
+		knownPeers:        make(map[string]time.Time),
 		keepAliveInterval: DefaultKeepAliveInterval,
 		choker:            newChoker(ChokeConfig{}),
 		acquired:          make(chan struct{}, 1)}, nil
@@ -239,7 +252,15 @@ type Stats struct {
 	DownloadLimit int64
 	ThrottleWaits int64
 	ThrottleWait  time.Duration
-	Peers         []PeerStats
+	// Peer-exchange accounting: gossip messages sent/received,
+	// addresses learned that were new, and download dials made to
+	// gossiped addresses. KnownPeers is the registry size now.
+	PeerExchangeSent     int64
+	PeerExchangeReceived int64
+	PeerExchangeLearned  int64
+	PeerExchangeDialed   int64
+	KnownPeers           int
+	Peers                []PeerStats
 }
 
 // Stats snapshots transfer totals and per-peer state.

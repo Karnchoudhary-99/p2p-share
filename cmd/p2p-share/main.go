@@ -7,11 +7,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Karnchoudhary-99/p2p-share/internal/dht"
@@ -386,6 +388,51 @@ func humanBytes(n int64) string {
 		exp++
 	}
 	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}
+
+// parseBandwidth parses a rate limit into bytes per second. Plain
+// numbers are bytes/sec; suffixes KB/MB/GB are decimal (1000-based,
+// as ISPs quote them) and KiB/MiB/GiB binary (1024-based). A
+// trailing /s is accepted and ignored, fractions are allowed
+// ("1.5MiB"), and "0" means unlimited. Anything else — negatives,
+// unknown units, overflow — is an error rather than a silent guess,
+// because a mistyped cap that quietly becomes unlimited is exactly
+// the failure the flag exists to prevent.
+func parseBandwidth(v string) (int64, error) {
+	v = strings.TrimSpace(strings.ToLower(v))
+	v = strings.TrimSuffix(v, "/s")
+	if v == "" {
+		return 0, fmt.Errorf("empty bandwidth value")
+	}
+	units := []struct {
+		suffix string
+		mult   float64
+	}{
+		{"kib", 1 << 10}, {"mib", 1 << 20}, {"gib", 1 << 30},
+		{"kb", 1e3}, {"mb", 1e6}, {"gb", 1e9},
+		{"b", 1},
+	}
+	mult := float64(1)
+	num := v
+	for _, u := range units {
+		if strings.HasSuffix(v, u.suffix) {
+			mult = u.mult
+			num = strings.TrimSpace(strings.TrimSuffix(v, u.suffix))
+			break
+		}
+	}
+	f, err := strconv.ParseFloat(num, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, fmt.Errorf("invalid bandwidth %q (want e.g. 500KB, 2MiB, 1048576)", v)
+	}
+	if f < 0 {
+		return 0, fmt.Errorf("bandwidth %q is negative", v)
+	}
+	bytesPerSec := f * mult
+	if bytesPerSec > 1<<62 {
+		return 0, fmt.Errorf("bandwidth %q is implausibly large", v)
+	}
+	return int64(bytesPerSec), nil
 }
 
 // repeatFlag collects a repeated string flag (-peer, -only).

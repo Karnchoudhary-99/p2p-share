@@ -34,6 +34,9 @@ func (d *download) runWebSeedWorker(ctx context.Context, seeds []*webseed.Client
 			}
 		}
 		d.fetchWebPiece(ctx, seeds, start, index)
+		if ctx.Err() != nil {
+			return
+		}
 		if d.complete() {
 			d.signalDone()
 			return
@@ -96,6 +99,13 @@ func (d *download) fetchWebPiece(ctx context.Context, seeds []*webseed.Client, s
 		d.notifyOthers(nil)
 	}()
 
+	// Pace before fetching: unlike a peer piece, which is already
+	// here when we see it, a web-seed fetch is ours to schedule, so
+	// the cap can hold the bytes off the wire entirely. One wait
+	// per piece, not per seed attempt — the piece lands once.
+	if err := n.waitDownload(ctx, int(n.m.Pieces[index].Length)); err != nil {
+		return
+	}
 	var lastErr error
 	for i := range seeds {
 		seed := seeds[(start+i)%len(seeds)]

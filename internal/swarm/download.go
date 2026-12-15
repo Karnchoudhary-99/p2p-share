@@ -579,6 +579,20 @@ func (d *download) handle(ctx context.Context, p *dlPeer, msg *peer.Message) err
 			return err
 		}
 		had := n.st.Has(index)
+		if !had {
+			// Verify before pacing, as in acceptPiece: corrupt
+			// bytes earn a disconnect, not download budget. The
+			// wait then paces storing/announcing and, through
+			// the pipeline refill that follows, asking for more.
+			// A duplicate copy skips the wait — it changes
+			// nothing and must not delay completion.
+			if !n.m.VerifyPiece(index, data) {
+				return fmt.Errorf("reject piece %d from %s: hash mismatch", index, p.conn.RemoteAddr())
+			}
+			if err := n.waitDownload(ctx, len(data)); err != nil {
+				return err
+			}
+		}
 		if err := n.st.Put(index, data); err != nil {
 			// Corrupt or out-of-manifest piece: never stored, and
 			// the sender is dropped — it does not hold what it

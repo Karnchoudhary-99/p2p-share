@@ -173,3 +173,19 @@ func TestRoutingStaleBuckets(t *testing.T) {
 		t.Fatalf("stale buckets after ageing = %d, want 256", len(got))
 	}
 }
+
+func TestRoutingRemoveAddr(t *testing.T) {
+	table := NewRoutingTable(ID{})
+	table.Add(contact(1, 7801))
+	table.Add(contact(2, 7801)) // same addr, different ID: a ghost pair
+	table.Add(contact(3, 7803))
+	if removed := table.RemoveAddr("127.0.0.1:7801"); removed != 2 {
+		t.Fatalf("removed %d, want 2", removed)
+	}
+	if table.Len() != 1 || table.Contacts()[0].ID != contact(3, 0).ID {
+		t.Fatalf("table after RemoveAddr = %v", table.Contacts())
+	}
+	if removed := table.RemoveAddr("127.0.0.1:9999"); removed != 0 {
+		t.Fatalf("removed %d for unknown addr", removed)
+	}
+}

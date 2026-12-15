@@ -132,6 +132,34 @@ func (t *RoutingTable) Remove(id ID) {
 	}
 }
 
+// RemoveAddr drops every contact at addr and returns how many
+// went. An address is one node's socket: when it stops answering
+// or answers under a new ID, any older contact claiming it is a
+// ghost — and a ghost left in the table would be saved to the
+// known-nodes file and retried on every future restart.
+func (t *RoutingTable) RemoveAddr(addr string) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	removed := 0
+	for idx, bucket := range t.buckets {
+		kept := bucket[:0]
+		for _, e := range bucket {
+			if e.contact.Addr == addr {
+				removed++
+				t.size--
+				continue
+			}
+			kept = append(kept, e)
+		}
+		// Zero the tail so dropped entries are not retained.
+		for i := len(kept); i < len(bucket); i++ {
+			bucket[i] = routingEntry{}
+		}
+		t.buckets[idx] = kept
+	}
+	return removed
+}
+
 // Len returns how many contacts the table holds.
 func (t *RoutingTable) Len() int {
 	t.mu.Lock()

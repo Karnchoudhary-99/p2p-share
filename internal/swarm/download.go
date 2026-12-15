@@ -477,7 +477,7 @@ func (d *download) runPeer(ctx context.Context, addr string) error {
 			if r.err != nil {
 				return r.err
 			}
-			if err := d.handle(p, r.msg); err != nil {
+			if err := d.handle(ctx, p, r.msg); err != nil {
 				return err
 			}
 		}
@@ -515,7 +515,7 @@ func (d *download) notifyOthers(except *dlPeer) {
 
 // handle folds one incoming message into the download. Returning an
 // error drops the peer.
-func (d *download) handle(p *dlPeer, msg *peer.Message) error {
+func (d *download) handle(ctx context.Context, p *dlPeer, msg *peer.Message) error {
 	n := d.node
 	switch msg.Type {
 	case peer.MsgBitfield, peer.MsgHave:
@@ -610,7 +610,7 @@ func (d *download) handle(p *dlPeer, msg *peer.Message) error {
 		if err != nil {
 			return err
 		}
-		return n.servePiece(p.conn, index)
+		return n.servePiece(ctx, p.conn, index)
 
 	case peer.MsgCancel:
 		_, err := msg.Index()

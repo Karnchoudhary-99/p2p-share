@@ -232,10 +232,13 @@ func TestLegacyPeerGetsWholePieceRequests(t *testing.T) {
 		}
 		defer raw.Close()
 		id, _ := peer.NewPeerID()
-		// Legacy handshake: no capability bits.
-		go func() {
-			_ = peer.WriteHandshake(raw, &peer.Handshake{RootHash: root, PeerID: id})
-		}()
+		// Legacy handshake: no capability bits. Written
+		// synchronously before any message so the bitfield can
+		// never race ahead of it on the stream; TCP buffers the
+		// leecher's handshake while we write ours.
+		if err := peer.WriteHandshake(raw, &peer.Handshake{RootHash: root, PeerID: id}); err != nil {
+			return
+		}
 		if _, err := peer.ReadHandshake(raw); err != nil {
 			return
 		}

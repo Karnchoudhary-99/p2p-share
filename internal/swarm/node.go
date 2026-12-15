@@ -272,14 +272,19 @@ func (n *Node) Stats() Stats {
 	downRate, downWaits, downWait := n.downLimit.snapshot()
 	s := Stats{Uploaded: n.totalUp, Downloaded: n.totalDown,
 		UploadLimit: upRate, DownloadLimit: downRate,
-		ThrottleWaits:     upWaits + downWaits,
-		ThrottleWait:      upWait + downWait,
-		RequestsTimedOut:  n.requestsTimedOut,
-		EndgameDuplicates: n.endgameDuplicates,
-		CancelsSent:       n.cancelsSent,
-		WebSeedPieces:     n.webSeedPieces,
-		WebSeedBytes:      n.webSeedBytes,
-		WebSeedFailures:   n.webSeedFailures}
+		ThrottleWaits:        upWaits + downWaits,
+		ThrottleWait:         upWait + downWait,
+		RequestsTimedOut:     n.requestsTimedOut,
+		EndgameDuplicates:    n.endgameDuplicates,
+		CancelsSent:          n.cancelsSent,
+		WebSeedPieces:        n.webSeedPieces,
+		WebSeedBytes:         n.webSeedBytes,
+		WebSeedFailures:      n.webSeedFailures,
+		PeerExchangeSent:     n.pexSent,
+		PeerExchangeReceived: n.pexReceived,
+		PeerExchangeLearned:  n.pexLearned,
+		PeerExchangeDialed:   n.pexDialed,
+		KnownPeers:           len(n.knownPeers)}
 	for c, st := range n.peers {
 		s.Peers = append(s.Peers, PeerStats{
 			Addr:       c.RemoteAddr().String(),

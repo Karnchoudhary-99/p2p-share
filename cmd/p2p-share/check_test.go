@@ -131,3 +131,34 @@ func TestCheckMissingStoreIsZeroPercent(t *testing.T) {
 		t.Fatal("check created the absent store directory")
 	}
 }
+
+func TestGetAssemblyFailureHintsAtCheckRepair(t *testing.T) {
+	man, storeDir, data := checkFixture(t)
+	// Fill the rest of the store so get believes it is complete by
+	// presence, while piece 1 stays corrupt on disk.
+	m, err := manifest.Load(man)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(storeDir, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 2; i < 4; i++ {
+		end := (i + 1) * 32
+		if end > len(data) {
+			end = len(data)
+		}
+		if err := st.Put(i, data[i*32:end]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out bytes.Buffer
+	err = run([]string{"get", "-dir", storeDir, "-o", filepath.Join(t.TempDir(), "out.bin"), man}, &out)
+	if err == nil {
+		t.Fatal("get assembled from a corrupt store")
+	}
+	if !strings.Contains(err.Error(), "check -repair") {
+		t.Fatalf("error does not hint at check -repair: %v", err)
+	}
+}

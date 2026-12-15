@@ -20,6 +20,16 @@ p2p-share get  -dht 127.0.0.1:6882 -o hello-copy.txt hello.manifest.json
 # A bare magnet link works too: peers, then the manifest itself,
 # are found through the DHT.
 p2p-share get -dht 127.0.0.1:6882 -o hello-copy.txt 'magnet:?xt=urn:p2p-share:<root>'
+
+# Save the nodes a run met, and rejoin through them next time —
+# after the first run no bootstrap address is needed at all:
+p2p-share get -dht 127.0.0.1:6882 -dht-known known.json -o hello-copy.txt hello.manifest.json
+p2p-share get -dht-known known.json -o hello-copy.txt hello.manifest.json
+p2p-share seed -dht-known known.json hello.manifest.json hello.txt
+
+# A standalone node can also join an existing DHT, persist its
+# table, and refresh it periodically:
+p2p-share dht -addr 127.0.0.1:6882 -bootstrap 127.0.0.1:6883 -known known.json -refresh 15m
 ```
 
 `examples/demo-dht.sh` runs the whole flow end to end, and

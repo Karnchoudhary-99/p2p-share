@@ -234,8 +234,8 @@ bash examples/demo-dht-known.sh
 bash examples/demo-blocks.sh
 bash examples/demo-partial-resume.sh
 bash examples/demo-check.sh
-```
 
 # Deep-check the local piece store; -repair removes proven-bad files:
 go run ./cmd/p2p-share check examples/hello.manifest.json
 go run ./cmd/p2p-share check -repair -json examples/hello.manifest.json
+```

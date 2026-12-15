@@ -35,7 +35,7 @@ func main() {
 
 func run(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: p2p-share <manifest|show|verify|seed|get|tracker|magnet|dht> ...")
+		return fmt.Errorf("usage: p2p-share <manifest|show|verify|check|seed|get|tracker|magnet|dht> ...")
 	}
 	switch args[0] {
 	case "manifest":
@@ -44,6 +44,8 @@ func run(args []string, out io.Writer) error {
 		return cmdShow(args[1:], out)
 	case "verify":
 		return cmdVerify(args[1:], out)
+	case "check":
+		return cmdCheck(args[1:], out)
 	case "seed":
 		return cmdSeed(args[1:], out)
 	case "get":
@@ -879,14 +881,14 @@ func cmdGet(args []string, out io.Writer) error {
 	}
 	if sel != nil {
 		if err := node.Store().AssembleSelection(dest, sel); err != nil {
-			return err
+			return assembleHint(err)
 		}
 		fmt.Fprintf(out, "done: %s (%d of %d files, %d bytes, root %s)\n",
 			dest, len(sel.Files), len(m.Files), sel.Bytes, m.RootHash)
 		return nil
 	}
 	if err := node.Store().Assemble(dest); err != nil {
-		return err
+		return assembleHint(err)
 	}
 	if m.IsMultiFile() {
 		fmt.Fprintf(out, "done: %s (%d files, %d bytes, root %s)\n", dest, len(m.Files), m.Size, m.RootHash)
@@ -894,6 +896,14 @@ func cmdGet(args []string, out io.Writer) error {
 		fmt.Fprintf(out, "done: %s (%d bytes, root %s)\n", dest, m.Size, m.RootHash)
 	}
 	return nil
+}
+
+// assembleHint points at the recovery path when assembly fails:
+// the usual cause is a piece file that is present (so the download
+// believed itself complete) but corrupt on disk, which only the
+// deep check can see and repair.
+func assembleHint(err error) error {
+	return fmt.Errorf("%w (if a held piece is corrupt on disk, run `p2p-share check -repair <manifest.json>` then retry get)", err)
 }
 
 // tracker [-addr host:port] runs a peer-discovery tracker until

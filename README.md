@@ -54,6 +54,9 @@ missing until each peer can reassemble and verify the whole file.
       piece store, so an interrupted `get` resumes mid-piece
       instead of re-fetching blocks it already had
       (spec: [docs/partial-resume.md](docs/partial-resume.md))
+- [x] Store check and repair: `check` re-hashes every held piece,
+      replays partials and names clutter; `-repair` removes only
+      what the audit proved bad (spec: [docs/store-check.md](docs/store-check.md))
 - [ ] Self-review checklist + public flip
 
 ## Design notes
@@ -154,6 +157,15 @@ missing until each peer can reassemble and verify the whole file.
   exactly like blocks in memory — a corrupt partial is discarded
   and re-fetched, and no peer is blamed for a block that came from
   disk. `-no-partial-resume` opts out.
+- Presence is not proof ([docs/store-check.md](docs/store-check.md)):
+  day to day a piece counts as held when its file exists, so silent
+  on-disk corruption would only surface at assembly. `check`
+  re-hashes every held piece (streamed), replays partials against
+  their header grid and names temp/orphan clutter; damage exits
+  non-zero, an incomplete-but-undamaged store is a progress report.
+  `check -repair` removes exactly the proven-bad files — corrupt
+  pieces are then re-fetched by the next `get` — truncates torn
+  partial tails, and never deletes orphan files.
 - The wire protocol ([docs/protocol.md](docs/protocol.md)) pins each
   connection to one manifest root hash in the handshake, frames every
   message with a length prefix (zero length = keep-alive), caps
@@ -221,4 +233,9 @@ bash examples/demo-pex.sh
 bash examples/demo-dht-known.sh
 bash examples/demo-blocks.sh
 bash examples/demo-partial-resume.sh
+bash examples/demo-check.sh
+
+# Deep-check the local piece store; -repair removes proven-bad files:
+go run ./cmd/p2p-share check examples/hello.manifest.json
+go run ./cmd/p2p-share check -repair -json examples/hello.manifest.json
 ```

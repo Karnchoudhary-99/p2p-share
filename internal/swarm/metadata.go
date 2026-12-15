@@ -105,6 +105,15 @@ func fetchManifestFrom(ctx context.Context, root [peer.RootHashLength]byte, root
 			// the serving node sends its bitfield on connect and
 			// the choker may speak before the metadata does.
 			continue
+		case peer.MsgPeerExchange:
+			// The serving node also gossips known peers on
+			// connect. Validate the shape, but a manifest fetch
+			// has no registry to learn into yet — the download
+			// that follows re-learns from its own connections.
+			if _, err := msg.PeerExchange(); err != nil {
+				return nil, err
+			}
+			continue
 		default:
 			return nil, fmt.Errorf("unexpected %s message while fetching manifest", msg.Type)
 		}

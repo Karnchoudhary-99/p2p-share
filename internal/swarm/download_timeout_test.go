@@ -76,8 +76,19 @@ func startScriptedPeer(t *testing.T, m *manifest.Manifest, data []byte,
 				return
 			}
 			switch msg.Type {
-			case peer.MsgRequest:
-				index, err := msg.Index()
+			case peer.MsgRequest, peer.MsgBlockRequest:
+				// Test pieces are smaller than one block, so a
+				// block request is a request for the whole piece;
+				// answering with the piece exercises the same
+				// scheduling paths.
+				var index int
+				if msg.Type == peer.MsgRequest {
+					index, err = msg.Index()
+				} else {
+					var r peer.BlockRequest
+					r, err = msg.BlockRange()
+					index = r.Index
+				}
 				if err != nil {
 					return
 				}

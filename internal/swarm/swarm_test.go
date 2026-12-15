@@ -226,8 +226,18 @@ func fakePeer(t *testing.T, m *manifest.Manifest, onRequest func(c *peer.Conn, i
 			if err != nil {
 				return
 			}
-			if msg.Type == peer.MsgRequest {
-				index, err := msg.Index()
+			if msg.Type == peer.MsgRequest || msg.Type == peer.MsgBlockRequest {
+				// Test pieces fit in one block; a block request is
+				// answered like a whole-piece one.
+				var index int
+				var err error
+				if msg.Type == peer.MsgRequest {
+					index, err = msg.Index()
+				} else {
+					var r peer.BlockRequest
+					r, err = msg.BlockRange()
+					index = r.Index
+				}
 				if err != nil || onRequest(c, index) != nil {
 					return
 				}

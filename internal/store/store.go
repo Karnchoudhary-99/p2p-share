@@ -21,6 +21,14 @@ type Store struct {
 	// mu serialises Put so two peers delivering the same piece at the
 	// same moment cannot interleave writes to one piece file.
 	mu sync.Mutex
+	// vmu guards verified; it is separate from mu because Put marks
+	// a piece verified while holding mu.
+	vmu sync.Mutex
+	// verified remembers the on-disk stat (size + mtime) of pieces
+	// whose hash has been checked, so GetRange can serve many blocks
+	// of one piece without re-hashing it per block. A piece file
+	// whose stat changes is re-verified before it is served again.
+	verified map[int]verifiedStat
 }
 
 // Open creates (if needed) the piece directory for m under dir.
@@ -31,7 +39,7 @@ func Open(dir string, m *manifest.Manifest) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	return &Store{dir: dir, m: m}, nil
+	return &Store{dir: dir, m: m, verified: make(map[int]verifiedStat)}, nil
 }
 
 // Manifest is the manifest this store holds pieces for.
@@ -76,6 +84,9 @@ func (s *Store) Put(index int, data []byte) error {
 		os.Remove(tmp)
 		return err
 	}
+	// Put verified the bytes before writing, so the file now on disk
+	// is known-good at its current stat.
+	s.markVerified(index)
 	return nil
 }
 
@@ -119,6 +130,7 @@ func (s *Store) Get(index int) ([]byte, error) {
 	if !s.m.VerifyPiece(index, data) {
 		return nil, errors.New("stored piece is corrupt")
 	}
+	s.markVerified(index)
 	return data, nil
 }
 

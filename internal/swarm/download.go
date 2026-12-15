@@ -83,6 +83,20 @@ type DownloadOptions struct {
 	// the cap only stops gossip from expanding the swarm further.
 	// Node.ConfigurePeerExchange(false) disables gossip entirely.
 	MaxPeers int
+	// BlockSize is the size of the blocks pieces are fetched in
+	// from peers that advertised block requests (see
+	// docs/block-requests.md). Default 16 KiB, clamped to
+	// 1 KiB..128 KiB. Smaller blocks waste less when a peer leaves
+	// mid-piece; larger ones mean fewer requests. Peers that did
+	// not advertise blocks are always asked whole, whatever this
+	// says.
+	BlockSize int
+	// NoBlocks disables block requests entirely: every peer is
+	// asked for whole pieces, as before blocks existed. That
+	// forfeits partial-piece progress and cannot fetch a piece
+	// larger than the wire payload cap, so it is mainly a
+	// debugging / interop escape hatch.
+	NoBlocks bool
 	// OnProgress, if set, is called after each newly stored wanted
 	// piece with the held and total wanted piece counts. It is
 	// called from peer goroutines and must be safe for concurrent
@@ -112,6 +126,7 @@ func (o DownloadOptions) withDefaults() DownloadOptions {
 	if o.MaxPeers > 200 {
 		o.MaxPeers = 200
 	}
+	o.BlockSize = normaliseBlockSize(o.BlockSize)
 	return o
 }
 
@@ -156,6 +171,12 @@ type download struct {
 	// leave them to the peers (or to the final error).
 	webClaims map[int]bool
 	webFailed map[int]bool
+	// partials are pieces being assembled from blocks, keyed by
+	// piece index. They belong to the download, not to the peer
+	// that sent the blocks: a departing peer's blocks stay, and
+	// the next peer is asked only for what is still missing.
+	// Guarded by mu, like the rest of the bookkeeping.
+	partials map[int]*partialPiece
 	// changed is closed and replaced whenever the claimable set
 	// may have grown (a piece arrived, a request was freed), waking
 	// web-seed workers waiting for work.
@@ -201,7 +222,22 @@ type dlPeer struct {
 	// pexSeen counts peer-exchange messages from this peer, for
 	// the per-connection flood cap. Owned by the peer goroutine.
 	pexSeen int
+	// Block-mode bookkeeping, guarded by download.mu: blockPieces
+	// are the claimed pieces being fetched by range from this
+	// peer, requested the block begins outstanding to it per
+	// piece, outstandingBlocks their total. The window cap keeps
+	// a huge piece from queueing thousands of block requests
+	// ahead of cancels on the connection.
+	blockPieces       map[int]bool
+	requested         map[int]map[int]bool
+	outstandingBlocks int
 }
+
+// maxOutstandingBlocksPerPeer caps block requests in flight to one
+// peer. At the default 16 KiB block size that is 512 KiB of data in
+// flight per peer — enough to keep a fast peer busy, small enough
+// that a cancel is never stuck behind a piece-sized queue.
+const maxOutstandingBlocksPerPeer = 32
 
 func (d *download) signalDone() { d.doneOnce.Do(func() { close(d.done) }) }
 
@@ -316,6 +352,7 @@ func (n *Node) Download(ctx context.Context, addrs []string, opts DownloadOption
 		peers:     make(map[*dlPeer]struct{}),
 		webClaims: make(map[int]bool),
 		webFailed: make(map[int]bool),
+		partials:  make(map[int]*partialPiece),
 		changed:   make(chan struct{}),
 		done:      make(chan struct{}),
 	}
@@ -520,12 +557,14 @@ func (d *download) runPeer(ctx context.Context, addr string) error {
 	defer n.unregister(c)
 
 	p := &dlPeer{
-		conn:      c,
-		session:   peer.NewSession(len(n.m.Pieces)),
-		claimed:   make([]bool, len(n.m.Pieces)),
-		mine:      make(map[int]bool),
-		abandoned: make(map[int]time.Time),
-		wake:      make(chan struct{}, 1),
+		conn:        c,
+		session:     peer.NewSession(len(n.m.Pieces)),
+		claimed:     make([]bool, len(n.m.Pieces)),
+		mine:        make(map[int]bool),
+		abandoned:   make(map[int]time.Time),
+		wake:        make(chan struct{}, 1),
+		blockPieces: make(map[int]bool),
+		requested:   make(map[int]map[int]bool),
 	}
 	d.mu.Lock()
 	d.peers[p] = struct{}{}
@@ -720,6 +759,9 @@ func (d *download) handle(ctx context.Context, p *dlPeer, msg *peer.Message) err
 		}
 		return nil
 
+	case peer.MsgBlock:
+		return d.handleBlock(ctx, p, msg)
+
 	case peer.MsgPeerExchange:
 		p.pexSeen++
 		if p.pexSeen > maxPeerExchangePerConn {
@@ -746,8 +788,19 @@ func (d *download) handle(ctx context.Context, p *dlPeer, msg *peer.Message) err
 		}
 		return n.servePiece(ctx, p.conn, index)
 
+	case peer.MsgBlockRequest:
+		r, err := msg.BlockRange()
+		if err != nil {
+			return err
+		}
+		return n.serveBlock(ctx, p.conn, r)
+
 	case peer.MsgCancel:
 		_, err := msg.Index()
+		return err
+
+	case peer.MsgBlockCancel:
+		_, err := msg.BlockRange()
 		return err
 
 	default:
@@ -778,6 +831,20 @@ func (d *download) refill(p *dlPeer) error {
 	}
 	missing := d.missing()
 	candidates := p.session.Candidates(missing)
+	useBlocks := d.useBlocks(p)
+	if !useBlocks {
+		// A whole-piece message must fit the wire payload cap; a
+		// larger piece can only come from a block-capable peer (or
+		// a web seed), so never claim it here and stall on a
+		// request the peer cannot answer.
+		fit := candidates[:0]
+		for _, i := range candidates {
+			if n.m.Pieces[i].Length <= peer.MaxPayloadSize-4 {
+				fit = append(fit, i)
+			}
+		}
+		candidates = fit
+	}
 	enteredEndgame := false
 	for {
 		d.mu.Lock()
@@ -813,6 +880,16 @@ func (d *download) refill(p *dlPeer) error {
 		}
 		duplicate := len(d.inflight[index]) > 0
 		d.claimLocked(p, index, time.Now())
+		if useBlocks {
+			// Claim the piece for range fetching; the partial
+			// (created now, or kept from an earlier peer) decides
+			// which blocks are still needed.
+			d.partialLocked(index)
+			if p.blockPieces == nil {
+				p.blockPieces = make(map[int]bool)
+			}
+			p.blockPieces[index] = true
+		}
 		if duplicate {
 			n.recordEndgameDuplicate()
 		}
@@ -821,11 +898,17 @@ func (d *download) refill(p *dlPeer) error {
 		}
 		d.mu.Unlock()
 
-		if err := p.conn.SendRequest(index); err != nil {
+		var sendErr error
+		if useBlocks {
+			sendErr = d.topUpBlocks(p)
+		} else {
+			sendErr = p.conn.SendRequest(index)
+		}
+		if sendErr != nil {
 			d.mu.Lock()
 			d.unclaimLocked(p, index)
 			d.mu.Unlock()
-			return err
+			return sendErr
 		}
 	}
 	if enteredEndgame {
@@ -876,6 +959,7 @@ func (d *download) unclaimLocked(p *dlPeer, index int) {
 	}
 	delete(p.mine, index)
 	delete(p.abandoned, index)
+	d.clearBlockRequestsLocked(p, index)
 }
 
 // forgetPeerRequestsLocked drops every outstanding request to p —
@@ -890,9 +974,13 @@ func (d *download) forgetPeerRequestsLocked(p *dlPeer) {
 				delete(d.inflight, i)
 			}
 		}
+		d.clearBlockRequestsLocked(p, i)
 	}
 	clear(p.mine)
 	clear(p.abandoned)
+	// Partial assemblies are deliberately kept: blocks this peer
+	// already sent stay folded in, and the next peer is asked only
+	// for the blocks still missing.
 }
 
 // settlePiece records that piece index has arrived from winner and
@@ -910,8 +998,10 @@ func (d *download) settlePiece(index int, winner *dlPeer) []*dlPeer {
 		}
 		delete(q.mine, index)
 		delete(q.abandoned, index)
+		d.clearBlockRequestsLocked(q, index)
 	}
 	delete(d.inflight, index)
+	delete(d.partials, index)
 	return losers
 }
 
@@ -957,6 +1047,7 @@ func (d *download) expireRequests(now time.Time) {
 			case d.node.st.Has(index):
 				// Arrived via another route; withdraw.
 				d.unclaimLocked(p, index)
+				delete(d.partials, index)
 				cancels = append(cancels, cancelReq{p, index})
 			case !active && len(d.inflight[index]) == 0 &&
 				now.Sub(p.abandoned[index]) >= d.opts.RequestTimeout:

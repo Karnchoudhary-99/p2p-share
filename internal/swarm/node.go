@@ -75,6 +75,12 @@ type Node struct {
 	webSeedPieces   int64
 	webSeedBytes    int64
 	webSeedFailures int64
+	// Block accounting: blocks served to peers that asked by range
+	// and new blocks accepted into partial assemblies. Whole-piece
+	// transfers count in neither; Uploaded/Downloaded count the
+	// bytes of both.
+	blocksServed   int64
+	blocksReceived int64
 
 	// keepAliveInterval is read at register time; see
 	// ConfigureKeepAlive.
@@ -244,6 +250,12 @@ type Stats struct {
 	WebSeedPieces   int64
 	WebSeedBytes    int64
 	WebSeedFailures int64
+	// BlocksServed/BlocksReceived count block-level transfers
+	// (see docs/block-requests.md): ranges served to block-capable
+	// peers, and new blocks folded into partial pieces. Duplicate
+	// blocks are not counted as received.
+	BlocksServed   int64
+	BlocksReceived int64
 	// UploadLimit/DownloadLimit are the configured caps in
 	// bytes/sec (0 = unlimited). ThrottleWaits counts transfers
 	// the caps made sleep, ThrottleWait their total scheduled
@@ -280,6 +292,8 @@ func (n *Node) Stats() Stats {
 		WebSeedPieces:        n.webSeedPieces,
 		WebSeedBytes:         n.webSeedBytes,
 		WebSeedFailures:      n.webSeedFailures,
+		BlocksServed:         n.blocksServed,
+		BlocksReceived:       n.blocksReceived,
 		PeerExchangeSent:     n.pexSent,
 		PeerExchangeReceived: n.pexReceived,
 		PeerExchangeLearned:  n.pexLearned,
@@ -423,6 +437,18 @@ func (n *Node) recordEndgameDuplicate() {
 func (n *Node) recordCancelSent() {
 	n.mu.Lock()
 	n.cancelsSent++
+	n.mu.Unlock()
+}
+
+func (n *Node) recordBlockServed() {
+	n.mu.Lock()
+	n.blocksServed++
+	n.mu.Unlock()
+}
+
+func (n *Node) recordBlockReceived() {
+	n.mu.Lock()
+	n.blocksReceived++
 	n.mu.Unlock()
 }
 
@@ -635,6 +661,23 @@ func (n *Node) handleConn(ctx context.Context, c *peer.Conn, dialAddr string) er
 			if err := n.servePiece(ctx, c, index); err != nil {
 				return err
 			}
+		case peer.MsgBlockRequest:
+			r, err := msg.BlockRange()
+			if err != nil {
+				return err
+			}
+			if err := n.serveBlock(ctx, c, r); err != nil {
+				return err
+			}
+		case peer.MsgBlock:
+			// A serving node that is not downloading has no partial
+			// assembly to fold a block into, and accepting blocks
+			// unsolicited would let a peer force piece-sized
+			// allocations. Validate the shape and ignore the data;
+			// whole pieces are how a peer gives us content here.
+			if _, _, _, err := msg.BlockData(); err != nil {
+				return err
+			}
 		case peer.MsgPiece:
 			index, data, err := msg.PieceData()
 			if err != nil {
@@ -680,8 +723,14 @@ func (n *Node) handleConn(ctx context.Context, c *peer.Conn, dialAddr string) er
 			// Requests are served synchronously in this loop, so by
 			// the time a cancel arrives the piece is already sent
 			// (or was never held). Validate the shape and move on;
-			// the receiver discards a piece it no longer needs.
+			// the receiver discards a piece it no longer needs. A
+			// whole-piece cancel also withdraws any block requests
+			// for that piece.
 			if _, err := msg.Index(); err != nil {
+				return err
+			}
+		case peer.MsgBlockCancel:
+			if _, err := msg.BlockRange(); err != nil {
 				return err
 			}
 		default:
@@ -722,6 +771,40 @@ func (n *Node) servePiece(ctx context.Context, c *peer.Conn, index int) error {
 		return err
 	}
 	n.recordUpload(c, len(data))
+	return nil
+}
+
+// serveBlock answers one block request: the range-checked slice of
+// a held piece, read through the store's verified-range path so a
+// corrupt-on-disk piece is never served in part either. The same
+// ignore-don't-punish rules as servePiece apply: choked peers,
+// unheld pieces and ranges outside the piece are simply not
+// answered (the requester's view may be stale); only a malformed
+// payload, rejected by the parser before this is called, drops the
+// connection.
+func (n *Node) serveBlock(ctx context.Context, c *peer.Conn, r peer.BlockRequest) error {
+	n.mu.Lock()
+	st, known := n.peers[c]
+	choked := known && st.choked
+	n.mu.Unlock()
+	if choked {
+		return nil
+	}
+	if r.Index < 0 || r.Index >= len(n.m.Pieces) || !n.st.Has(r.Index) {
+		return nil
+	}
+	data, err := n.st.GetRange(r.Index, r.Begin, r.Length)
+	if err != nil {
+		return nil // out of range or corrupt on disk: behave as if not held
+	}
+	if err := n.waitUpload(ctx, len(data)); err != nil {
+		return err
+	}
+	if err := c.SendBlock(r.Index, r.Begin, data); err != nil {
+		return err
+	}
+	n.recordUpload(c, len(data))
+	n.recordBlockServed()
 	return nil
 }
 

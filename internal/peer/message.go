@@ -29,6 +29,15 @@ const (
 	MsgMetadataRequest MessageType = 9  // please send the manifest (no payload)
 	MsgMetadata        MessageType = 10 // here is the manifest (payload: manifest JSON)
 	MsgPeerExchange    MessageType = 11 // gossip of other peers' listen addresses (payload: length-prefixed host:port strings)
+	// Types 12-14 are the block-request extension: a piece is
+	// fetched in fixed-size blocks (see block.go) instead of
+	// whole, so a partial piece survives a peer leaving and a
+	// piece larger than MaxPayloadSize can still be served.
+	// They are only sent to peers that advertised the capability
+	// in the handshake; older peers keep using request/piece.
+	MsgBlockRequest MessageType = 12 // please send one block (payload: index, begin, length)
+	MsgBlock        MessageType = 13 // here is one block (payload: index, begin, data)
+	MsgBlockCancel  MessageType = 14 // no longer need one block (payload: index, begin, length)
 )
 
 // String names the message type for logs.
@@ -58,20 +67,26 @@ func (t MessageType) String() string {
 		return "metadata"
 	case MsgPeerExchange:
 		return "peer-exchange"
+	case MsgBlockRequest:
+		return "block-request"
+	case MsgBlock:
+		return "block"
+	case MsgBlockCancel:
+		return "block-cancel"
 	default:
 		return fmt.Sprintf("unknown(%d)", byte(t))
 	}
 }
 
 // valid reports whether t is a message type this protocol defines.
-func (t MessageType) valid() bool { return t <= MsgPeerExchange }
+func (t MessageType) valid() bool { return t <= MsgBlockCancel }
 
 // MaxPayloadSize caps one message's payload. The cap is a memory-safety
 // bound checked before allocating: a hostile or buggy peer announcing a
 // 4 GiB message must be rejected from its 4-byte prefix alone. At
 // 16 MiB it is far above the default 256 KiB piece size, so whole-piece
-// messages fit comfortably; manifests with larger pieces cannot be
-// served over the wire until block-level requests exist.
+// messages fit comfortably; manifests with larger pieces are served
+// through block requests (block.go) instead of whole.
 const MaxPayloadSize = 16 << 20
 
 var (

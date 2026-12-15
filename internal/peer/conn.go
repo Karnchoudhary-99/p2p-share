@@ -27,6 +27,11 @@ type Conn struct {
 	RemoteID PeerID
 	// RootHash is the swarm both sides agreed on.
 	RootHash [RootHashLength]byte
+	// RemoteSupportsBlocks is whether the remote peer advertised
+	// block-level requests in its handshake. Block messages must
+	// only be sent when it is true; whole-piece requests work
+	// either way.
+	RemoteSupportsBlocks bool
 }
 
 // ExchangeHandshake performs the symmetric handshake on an established
@@ -52,9 +57,11 @@ func ExchangeHandshake(conn net.Conn, root [RootHashLength]byte, ownID PeerID, t
 		defer conn.SetDeadline(time.Time{})
 	}
 
+	own := &Handshake{RootHash: root, PeerID: ownID}
+	own.SetSupportsBlocks()
 	writeErr := make(chan error, 1)
 	go func() {
-		writeErr <- WriteHandshake(conn, &Handshake{RootHash: root, PeerID: ownID})
+		writeErr <- WriteHandshake(conn, own)
 	}()
 
 	remote, readErr := ReadHandshake(conn)
@@ -74,10 +81,11 @@ func ExchangeHandshake(conn net.Conn, root [RootHashLength]byte, ownID PeerID, t
 		return nil, ErrSelfConnection
 	}
 	return &Conn{
-		conn:     conn,
-		reader:   bufio.NewReader(conn),
-		RemoteID: remote.PeerID,
-		RootHash: root,
+		conn:                 conn,
+		reader:               bufio.NewReader(conn),
+		RemoteID:             remote.PeerID,
+		RootHash:             root,
+		RemoteSupportsBlocks: remote.SupportsBlocks(),
 	}, nil
 }
 
@@ -145,6 +153,35 @@ func (c *Conn) SendPiece(index int, data []byte) error {
 	return c.Send(msg)
 }
 func (c *Conn) SendMetadataRequest() error { return c.Send(NewMetadataRequest()) }
+
+// SendBlockRequest asks for one block of a piece. Only send it to a
+// peer whose handshake advertised the capability
+// (RemoteSupportsBlocks); older peers treat the type as unknown.
+func (c *Conn) SendBlockRequest(r BlockRequest) error {
+	msg, err := NewBlockRequest(r)
+	if err != nil {
+		return err
+	}
+	return c.Send(msg)
+}
+
+// SendBlockCancel withdraws one block request.
+func (c *Conn) SendBlockCancel(r BlockRequest) error {
+	msg, err := NewBlockCancel(r)
+	if err != nil {
+		return err
+	}
+	return c.Send(msg)
+}
+
+// SendBlock sends one block of a piece we hold.
+func (c *Conn) SendBlock(index, begin int, data []byte) error {
+	msg, err := NewBlock(index, begin, data)
+	if err != nil {
+		return err
+	}
+	return c.Send(msg)
+}
 
 // SendPeerExchange gossips listen addresses of other swarm members
 // to this peer (see NewPeerExchange for the shape and bounds).

@@ -46,6 +46,10 @@ missing until each peer can reassemble and verify the whole file.
 - [x] DHT maintenance: routing-table refresh (ping stale contacts,
       explore stale buckets) and a known-nodes file, so restarts
       rejoin with no bootstrap address (spec: [docs/dht.md](docs/dht.md))
+- [x] Block requests: pieces fetched in 16 KiB blocks from peers
+      that advertise the capability, partial pieces survive a peer
+      leaving, pieces over the 16 MiB wire cap become servable
+      (spec: [docs/block-requests.md](docs/block-requests.md))
 - [ ] Self-review checklist + public flip
 
 ## Design notes
@@ -132,6 +136,12 @@ missing until each peer can reassemble and verify the whole file.
   Gossiped addresses are untrusted hints like tracker results;
   `-no-pex` turns gossip off entirely for peers that only want
   to talk to addresses they chose.
+- Pieces are fetched in blocks where the peer supports it
+  ([docs/block-requests.md](docs/block-requests.md)): capability is
+  negotiated in the handshake, a partial piece survives its peer
+  leaving (the next peer is asked only for the missing blocks),
+  and a piece larger than the 16 MiB message cap can still be
+  served. Legacy peers are only ever asked whole.
 - The wire protocol ([docs/protocol.md](docs/protocol.md)) pins each
   connection to one manifest root hash in the handshake, frames every
   message with a length prefix (zero length = keep-alive), caps
@@ -197,4 +207,5 @@ bash examples/demo-webseed.sh
 bash examples/demo-bandwidth.sh
 bash examples/demo-pex.sh
 bash examples/demo-dht-known.sh
+bash examples/demo-blocks.sh
 ```

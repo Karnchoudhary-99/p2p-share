@@ -2,9 +2,11 @@
 
 Peers exchange file pieces over a single stream connection (TCP in
 normal use). The layout mirrors the classic BitTorrent peer protocol
-where that helps familiarity, with two simplifications: pieces are
-requested and sent **whole** (no sub-piece blocks), and the swarm is
+where that helps familiarity, with one simplification: the swarm is
 identified by the **manifest root hash** instead of an info-hash.
+Pieces are requested **whole** by default, or in sub-piece blocks
+with peers that advertise the block capability (see
+[block-requests.md](block-requests.md)).
 
 All integers are big-endian. A peer that violates the layouts below —
 wrong lengths, unknown types, out-of-range indexes, spare bitfield
@@ -19,7 +21,7 @@ the other's before any message is read:
 | --- | --- |
 | 1 | length of the protocol name (11) |
 | 11 | protocol name, `p2p-share/1` |
-| 8 | reserved (zero; future feature bits) |
+| 8 | reserved (feature bits; byte 0 bit 0 = block requests) |
 | 32 | manifest root hash (SHA-256) |
 | 20 | peer ID (`-PS0001-` + 12 random bytes) |
 
@@ -42,7 +44,8 @@ A length of **zero** is a keep-alive (no type byte); receivers skip
 it. Payloads are capped at 16 MiB, checked from the length prefix
 before allocating, so a hostile prefix cannot force a huge allocation.
 The cap is far above the default 256 KiB piece size; a manifest built
-with larger pieces cannot be served until block-level requests exist.
+with pieces larger than the cap is served through block requests
+instead of whole.
 
 | Type | Name | Payload |
 | --- | --- | --- |
@@ -58,6 +61,9 @@ with larger pieces cannot be served until block-level requests exist.
 | 9 | metadata-request | — (extension: send the manifest) |
 | 10 | metadata | manifest JSON (extension, see [magnet.md](magnet.md)) |
 | 11 | peer-exchange | length-prefixed `host:port` strings (extension, see [peer-exchange.md](peer-exchange.md)) |
+| 12 | block-request | index, begin, length (extension, see [block-requests.md](block-requests.md)) |
+| 13 | block | index, begin, data (extension) |
+| 14 | block-cancel | index, begin, length (extension) |
 
 ## Session rules
 
@@ -72,8 +78,14 @@ with larger pieces cannot be served until block-level requests exist.
 - A `piece` message is only a claim: the receiver verifies the data
   against the manifest hash before storing it, so a corrupt or
   malicious piece is discarded, never written to the output file.
-- `cancel` withdraws a request; the piece may still arrive if it was
+- `cancel` withdraws a request — a whole-piece cancel also withdraws
+  block requests for that piece; the piece may still arrive if it was
   already in flight, and is then handled like any other piece.
+- Block messages (types 12–14) are only sent to peers that advertised
+  the capability in the handshake reserved bytes; a peer that did not
+  is only ever sent whole-piece requests. See
+  [block-requests.md](block-requests.md) for assembly, scheduling and
+  corruption rules.
 - `metadata-request` (type 9, a p2p-share extension) asks for the
   swarm's manifest so a magnet-link leecher can bootstrap; the
   `metadata` answer (type 10) is the manifest JSON. It is served

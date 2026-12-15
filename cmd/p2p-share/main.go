@@ -35,7 +35,7 @@ func main() {
 
 func run(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: p2p-share <manifest|show|verify|seed|get|tracker|magnet|dht> ...")
+		return fmt.Errorf("usage: p2p-share <manifest|show|verify|check|seed|get|tracker|magnet|dht> ...")
 	}
 	switch args[0] {
 	case "manifest":
@@ -44,6 +44,8 @@ func run(args []string, out io.Writer) error {
 		return cmdShow(args[1:], out)
 	case "verify":
 		return cmdVerify(args[1:], out)
+	case "check":
+		return cmdCheck(args[1:], out)
 	case "seed":
 		return cmdSeed(args[1:], out)
 	case "get":

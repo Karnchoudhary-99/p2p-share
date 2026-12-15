@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Karnchoudhary-99/p2p-share/internal/dht"
@@ -679,6 +680,7 @@ func cmdGet(args []string, out io.Writer) error {
 	noPEX := fs.Bool("no-pex", false, "disable peer exchange: only dial the peers given/discovered, never gossiped ones")
 	blockSize := fs.String("block-size", "", "block size for fetching pieces from block-capable peers, e.g. 16KiB (default 16KiB, range 1KiB-128KiB)")
 	noBlocks := fs.Bool("no-blocks", false, "fetch whole pieces only, never block requests (cannot fetch pieces over 16 MiB)")
+	noPartialResume := fs.Bool("no-partial-resume", false, "do not persist/resume half-fetched pieces; an interrupted get re-fetches their blocks")
 	maxPeers := fs.Int("max-peers", 0, "cap on peers dialled in total, including peer-exchange discoveries (default 50)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -814,16 +816,23 @@ func cmdGet(args []string, out io.Writer) error {
 			go func() { _ = node.Serve(ctx, ln) }()
 		}
 		start := time.Now()
+		// OnProgress is called from peer and web-seed goroutines
+		// concurrently; serialise the writes so progress lines
+		// cannot interleave (or race on a non-thread-safe writer).
+		var progressMu sync.Mutex
 		err := node.Download(ctx, peers, swarm.DownloadOptions{
-			RequestTimeout: *requestTimeout,
-			NoEndgame:      *noEndgame,
-			BlockSize:      blockBytes,
-			NoBlocks:       *noBlocks,
-			Wanted:         wanted,
-			WebSeeds:       webSeeds,
-			MaxPeers:       *maxPeers,
+			RequestTimeout:  *requestTimeout,
+			NoEndgame:       *noEndgame,
+			BlockSize:       blockBytes,
+			NoBlocks:        *noBlocks,
+			NoPartialResume: *noPartialResume,
+			Wanted:          wanted,
+			WebSeeds:        webSeeds,
+			MaxPeers:        *maxPeers,
 			OnProgress: func(have, total int) {
+				progressMu.Lock()
 				fmt.Fprintf(out, "\r%d/%d pieces", have, total)
+				progressMu.Unlock()
 			},
 		})
 		fmt.Fprintln(out)
@@ -858,6 +867,14 @@ func cmdGet(args []string, out io.Writer) error {
 		if s.BlocksReceived > 0 || s.BlocksServed > 0 {
 			fmt.Fprintf(out, "blocks: %d received, %d served\n",
 				s.BlocksReceived, s.BlocksServed)
+		}
+		if s.BlocksResumed > 0 {
+			fmt.Fprintf(out, "partial resume: %d block(s) reused from an earlier run\n",
+				s.BlocksResumed)
+		}
+		if s.PartialSaveFailures > 0 {
+			fmt.Fprintf(out, "partial resume: %d block(s) could not be saved for resume\n",
+				s.PartialSaveFailures)
 		}
 	}
 	if sel != nil {

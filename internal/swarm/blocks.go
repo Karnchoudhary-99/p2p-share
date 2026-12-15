@@ -34,6 +34,11 @@ type partialPiece struct {
 	// bad block cannot be attributed, so the partial is discarded
 	// and the piece re-fetched without punishing anyone.
 	contributors map[*dlPeer]bool
+	// resumed marks blocks loaded from disk at download start
+	// (partial-piece persistence). Their sender is unknown, so a
+	// hash failure can never be attributed to a peer of this run
+	// alone — soleContributor reports nil for a resumed partial.
+	resumed bool
 }
 
 func newPartialPiece(index, pieceLen, blockSize int) *partialPiece {
@@ -118,9 +123,10 @@ func (p *partialPiece) add(begin int, data []byte, from *dlPeer) (added, complet
 }
 
 // soleContributor is the only peer that sent accepted blocks, or nil
-// when zero or several did.
+// when zero or several did — or when some blocks were resumed from
+// disk, since the bad block might be one of those.
 func (p *partialPiece) soleContributor() *dlPeer {
-	if len(p.contributors) != 1 {
+	if p.resumed || len(p.contributors) != 1 {
 		return nil
 	}
 	for q := range p.contributors {
@@ -171,6 +177,73 @@ func (d *download) partialLocked(index int) *partialPiece {
 		d.partials[index] = part
 	}
 	return part
+}
+
+// preloadPartials seeds the partial assemblies from blocks an
+// earlier run persisted, before any peer is dialled, so the first
+// claim on a half-fetched piece asks only for its missing blocks.
+// Only wanted, not-yet-held pieces are loaded; a partial for an
+// unwanted piece stays on disk for a later, wider download. The
+// blocks are unverified — the assembled piece still has to pass
+// its hash, and a failure discards the partial without blaming
+// anyone (see partialPiece.resumed). Load errors are ignored: a
+// partial that cannot be read is simply re-fetched.
+func (d *download) preloadPartials() {
+	if d.opts.NoBlocks || d.opts.NoPartialResume {
+		return
+	}
+	resumed := 0
+	for _, index := range d.wanted {
+		if d.node.st.Has(index) {
+			continue
+		}
+		saved, ok, err := d.node.st.LoadPartial(index, d.opts.BlockSize)
+		if err != nil || !ok {
+			continue
+		}
+		part := newPartialPiece(index, int(d.node.m.Pieces[index].Length),
+			d.opts.BlockSize)
+		copy(part.buf, saved.Data)
+		copy(part.have, saved.Have)
+		part.received = saved.Received()
+		part.resumed = true
+		d.partials[index] = part
+		resumed += part.received
+	}
+	if resumed > 0 {
+		d.node.recordBlocksResumed(int64(resumed))
+	}
+}
+
+// persistBlock appends one newly accepted block to the piece's
+// partial file in the store, so an interrupted download resumes
+// mid-piece. The append is one write of the block itself, however
+// large the piece. persistMu serialises appends against the
+// corrupt-assembly cleanup, so a block of a failed assembly cannot
+// be written back after its partial file was deleted. A failure is
+// counted, never fatal: persistence is an optimisation, and a full
+// or read-only disk must not kill a download that is otherwise
+// progressing.
+func (d *download) persistBlock(index, begin int, data []byte) {
+	if d.opts.NoPartialResume {
+		return
+	}
+	d.persistMu.Lock()
+	defer d.persistMu.Unlock()
+	d.mu.Lock()
+	part := d.partials[index]
+	live := part != nil && !part.complete()
+	blockSize := d.opts.BlockSize
+	if live {
+		blockSize = part.blockSize
+	}
+	d.mu.Unlock()
+	if !live {
+		return // settled or discarded while this block was in flight
+	}
+	if err := d.node.st.AppendPartialBlock(index, blockSize, begin, data); err != nil {
+		d.node.recordPartialSaveFailure()
+	}
 }
 
 // clearBlockRequestsLocked forgets p's outstanding block requests
@@ -319,6 +392,10 @@ func (d *download) handleBlock(ctx context.Context, p *dlPeer, msg *peer.Message
 	n.recordDownload(p.conn, len(data))
 	n.recordBlockReceived()
 	if !complete {
+		// Persist before asking for more: if the process dies
+		// now, the next run resumes from this block instead of
+		// re-fetching it.
+		d.persistBlock(index, begin, data)
 		return d.topUpBlocks(p)
 	}
 
@@ -388,8 +465,16 @@ func (d *download) noteBlockArrival(p *dlPeer, index, begin int) {
 }
 
 // freeCorruptPiece discards a failed assembly and every claim on the
-// piece, so it returns to the pool for a fresh fetch.
+// piece, so it returns to the pool for a fresh fetch. The persisted
+// partial goes too: its blocks are part of the failed assembly and
+// must not be resumed into the re-fetch.
 func (d *download) freeCorruptPiece(index int) {
+	// persistMu first (the same order persistBlock takes them):
+	// no block of the failed assembly may be appended after the
+	// partial file is deleted.
+	d.persistMu.Lock()
+	defer d.persistMu.Unlock()
+	d.node.st.DeletePartial(index)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	defer d.signalChangedLocked()

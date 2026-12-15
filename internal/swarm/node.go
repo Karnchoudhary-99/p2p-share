@@ -81,6 +81,12 @@ type Node struct {
 	// bytes of both.
 	blocksServed   int64
 	blocksReceived int64
+	// Partial-resume accounting: blocks loaded from persisted
+	// partials at download start (traffic this run did not have
+	// to re-fetch) and partial saves that failed (counted, never
+	// fatal — see download.persistBlock).
+	blocksResumed       int64
+	partialSaveFailures int64
 
 	// keepAliveInterval is read at register time; see
 	// ConfigureKeepAlive.
@@ -253,9 +259,14 @@ type Stats struct {
 	// BlocksServed/BlocksReceived count block-level transfers
 	// (see docs/block-requests.md): ranges served to block-capable
 	// peers, and new blocks folded into partial pieces. Duplicate
-	// blocks are not counted as received.
-	BlocksServed   int64
-	BlocksReceived int64
+	// blocks are not counted as received. BlocksResumed counts
+	// blocks loaded from persisted partials at download start
+	// (see docs/partial-resume.md); PartialSaveFailures counts
+	// partial saves that failed without stopping the download.
+	BlocksServed        int64
+	BlocksReceived      int64
+	BlocksResumed       int64
+	PartialSaveFailures int64
 	// UploadLimit/DownloadLimit are the configured caps in
 	// bytes/sec (0 = unlimited). ThrottleWaits counts transfers
 	// the caps made sleep, ThrottleWait their total scheduled
@@ -294,6 +305,8 @@ func (n *Node) Stats() Stats {
 		WebSeedFailures:      n.webSeedFailures,
 		BlocksServed:         n.blocksServed,
 		BlocksReceived:       n.blocksReceived,
+		BlocksResumed:        n.blocksResumed,
+		PartialSaveFailures:  n.partialSaveFailures,
 		PeerExchangeSent:     n.pexSent,
 		PeerExchangeReceived: n.pexReceived,
 		PeerExchangeLearned:  n.pexLearned,
@@ -449,6 +462,18 @@ func (n *Node) recordBlockServed() {
 func (n *Node) recordBlockReceived() {
 	n.mu.Lock()
 	n.blocksReceived++
+	n.mu.Unlock()
+}
+
+func (n *Node) recordBlocksResumed(count int64) {
+	n.mu.Lock()
+	n.blocksResumed += count
+	n.mu.Unlock()
+}
+
+func (n *Node) recordPartialSaveFailure() {
+	n.mu.Lock()
+	n.partialSaveFailures++
 	n.mu.Unlock()
 }
 

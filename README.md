@@ -50,6 +50,10 @@ missing until each peer can reassemble and verify the whole file.
       that advertise the capability, partial pieces survive a peer
       leaving, pieces over the 16 MiB wire cap become servable
       (spec: [docs/block-requests.md](docs/block-requests.md))
+- [x] Partial-piece resume: accepted blocks are persisted in the
+      piece store, so an interrupted `get` resumes mid-piece
+      instead of re-fetching blocks it already had
+      (spec: [docs/partial-resume.md](docs/partial-resume.md))
 - [ ] Self-review checklist + public flip
 
 ## Design notes
@@ -142,6 +146,14 @@ missing until each peer can reassemble and verify the whole file.
   leaving (the next peer is asked only for the missing blocks),
   and a piece larger than the 16 MiB message cap can still be
   served. Legacy peers are only ever asked whole.
+- Partial progress also survives the process
+  ([docs/partial-resume.md](docs/partial-resume.md)): every
+  accepted block is appended to a `.partial` file in the piece
+  store, and the next `get` resumes mid-piece from it. Resumed
+  blocks are unverified until the assembled piece passes its hash,
+  exactly like blocks in memory — a corrupt partial is discarded
+  and re-fetched, and no peer is blamed for a block that came from
+  disk. `-no-partial-resume` opts out.
 - The wire protocol ([docs/protocol.md](docs/protocol.md)) pins each
   connection to one manifest root hash in the handshake, frames every
   message with a length prefix (zero length = keep-alive), caps
@@ -208,4 +220,5 @@ bash examples/demo-bandwidth.sh
 bash examples/demo-pex.sh
 bash examples/demo-dht-known.sh
 bash examples/demo-blocks.sh
+bash examples/demo-partial-resume.sh
 ```

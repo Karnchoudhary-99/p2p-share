@@ -97,6 +97,13 @@ type DownloadOptions struct {
 	// larger than the wire payload cap, so it is mainly a
 	// debugging / interop escape hatch.
 	NoBlocks bool
+	// NoPartialResume disables partial-piece persistence: blocks
+	// of a half-fetched piece are kept in memory only, so an
+	// interrupted download re-fetches them next run, and any
+	// partials saved by earlier runs are left untouched on disk.
+	// The default persists every accepted block to the piece
+	// store and resumes from it (see docs/partial-resume.md).
+	NoPartialResume bool
 	// OnProgress, if set, is called after each newly stored wanted
 	// piece with the held and total wanted piece counts. It is
 	// called from peer goroutines and must be safe for concurrent
@@ -177,6 +184,10 @@ type download struct {
 	// the next peer is asked only for what is still missing.
 	// Guarded by mu, like the rest of the bookkeeping.
 	partials map[int]*partialPiece
+	// persistMu serialises partial-piece saves to the store so a
+	// snapshot taken for one block arrival cannot overwrite a
+	// newer one from a concurrent arrival.
+	persistMu sync.Mutex
 	// changed is closed and replaced whenever the claimable set
 	// may have grown (a piece arrived, a request was freed), waking
 	// web-seed workers waiting for work.
@@ -356,6 +367,9 @@ func (n *Node) Download(ctx context.Context, addrs []string, opts DownloadOption
 		changed:   make(chan struct{}),
 		done:      make(chan struct{}),
 	}
+	// Resume half-fetched pieces from blocks an earlier run
+	// persisted, before dialling anyone.
+	d.preloadPartials()
 
 	// The store can also be completed by inbound connections (Serve
 	// running alongside); watch for that so Download does not wait

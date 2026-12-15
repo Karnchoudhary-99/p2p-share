@@ -43,6 +43,9 @@ missing until each peer can reassemble and verify the whole file.
 - [x] Peer exchange: connected peers gossip listen addresses, so
       one starting peer finds the whole swarm with no tracker or
       DHT (spec: [docs/peer-exchange.md](docs/peer-exchange.md))
+- [x] DHT maintenance: routing-table refresh (ping stale contacts,
+      explore stale buckets) and a known-nodes file, so restarts
+      rejoin with no bootstrap address (spec: [docs/dht.md](docs/dht.md))
 - [ ] Self-review checklist + public flip
 
 ## Design notes
@@ -103,7 +106,11 @@ missing until each peer can reassemble and verify the whole file.
   manifest and the file. Announces require a token from
   `get_peers`, so a node can only announce an address it can
   receive replies at; like the tracker, the DHT is untrusted and
-  piece hashes still decide what is accepted.
+  piece hashes still decide what is accepted. Long-lived nodes
+  refresh their routing tables (stale contacts pinged and
+  evicted, stale buckets explored), and `-dht-known file`
+  persists known nodes so a restarted seeder or leecher rejoins
+  through them with no bootstrap address at all.
 - A leecher need not take the whole tree
   ([docs/selective-download.md](docs/selective-download.md)):
   `get -only disc2 -only notes.txt` fetches only the pieces those
@@ -168,6 +175,11 @@ go run ./cmd/p2p-share dht -addr 127.0.0.1:6882
 go run ./cmd/p2p-share seed -dht 127.0.0.1:6882 examples/hello.manifest.json examples/hello.txt
 go run ./cmd/p2p-share get -dht 127.0.0.1:6882 -o hello-copy.txt examples/hello.manifest.json
 
+# Save known DHT nodes and rejoin through them next time —
+# no bootstrap address needed after the first run:
+go run ./cmd/p2p-share get -dht 127.0.0.1:6882 -dht-known known.json -o hello-copy.txt examples/hello.manifest.json
+go run ./cmd/p2p-share get -dht-known known.json -o hello-copy2.txt examples/hello.manifest.json
+
 # Or let peer exchange find the swarm — one peer is enough.
 # A leecher that listens can introduce the next leecher:
 go run ./cmd/p2p-share get -peer 127.0.0.1:6881 -listen 127.0.0.1:6883 -o hello-copy.txt examples/hello.manifest.json
@@ -184,4 +196,5 @@ bash examples/demo-dht.sh
 bash examples/demo-webseed.sh
 bash examples/demo-bandwidth.sh
 bash examples/demo-pex.sh
+bash examples/demo-dht-known.sh
 ```

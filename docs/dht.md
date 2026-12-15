@@ -22,7 +22,9 @@ p2p-share get  -dht 127.0.0.1:6882 -o hello-copy.txt hello.manifest.json
 p2p-share get -dht 127.0.0.1:6882 -o hello-copy.txt 'magnet:?xt=urn:p2p-share:<root>'
 ```
 
-`examples/demo-dht.sh` runs the whole flow end to end.
+`examples/demo-dht.sh` runs the whole flow end to end, and
+`examples/demo-dht-known.sh` shows a restart rejoining with no
+bootstrap address at all (below).
 
 ## Design
 
@@ -30,8 +32,9 @@ p2p-share get -dht 127.0.0.1:6882 -o hello-copy.txt 'magnet:?xt=urn:p2p-share:<r
   space as manifest root hashes (SHA-256). "The nodes closest to
   a root hash" is therefore a well-defined place to store that
   swarm's peer list, and distance is XOR distance, as in
-  Kademlia. IDs are per-process: a restarted node rejoins as a
-  new node and re-announces.
+  Kademlia. A node's own ID is per-process: a restarted node
+  rejoins as a new node and re-announces — but the contacts it
+  knew can be saved and reused (known nodes, below).
 - **Routing table.** 256 k-buckets (k = 8), one per possible
   first-differing-bit position relative to the node's own ID,
   most-recently-seen last. A full bucket drops newcomers rather
@@ -61,6 +64,32 @@ p2p-share get -dht 127.0.0.1:6882 -o hello-copy.txt 'magnet:?xt=urn:p2p-share:<r
   at most 8 nodes or 50 peers. Datagrams are capped at 8 KiB and
   validated whole — unknown fields, bad IDs, undialable
   addresses are dropped, never half-applied.
+- **Refresh.** Every contact carries a last-seen time. A
+  long-lived node periodically pings the contacts it has not
+  heard from within 15 minutes (the peer-store TTL), evicts the
+  silent, replaces any whose address now answers under a
+  different ID, and runs lookups toward random IDs in a few
+  buckets holding no fresh contact, so the far corners of the
+  table keep filling instead of only the bootstrap
+  neighbourhood. Fresh contacts are never pinged, so refresh on
+  a busy node is nearly free. The standalone `dht` command
+  refreshes every `-refresh` (default 15m, `0` disables); a
+  seeder refreshes on its announce tick.
+- **Known nodes.** `-known file` (standalone `dht`) and
+  `-dht-known file` (`seed`/`get`) persist the routing table to
+  a small JSON file and load it back next run, so a restart can
+  rejoin through last time's nodes with no bootstrap address
+  typed in — a bare magnet link plus the file is enough. Saved
+  contacts load as unverified hints (stale by construction):
+  they are pinged by refresh/bootstrap before anything trusts
+  them, and a file of dead addresses costs a few failed pings.
+  The file is written atomically with `0600` permissions and
+  read strictly — size-capped, unknown fields, trailing data,
+  duplicate IDs/addresses and malformed contacts load nothing;
+  a missing file is a first run, a broken one is reported and
+  ignored. A standalone node also accepts `-bootstrap addr`
+  (repeatable) to join an existing DHT instead of only waiting
+  for joiners, and verifies its saved contacts at startup.
 - **Untrusted, like the tracker.** The DHT can return wrong or
   hostile addresses; the worst case is a wasted dial. Piece
   hashes in the manifest remain the trust anchor, and a magnet
@@ -93,9 +122,10 @@ have it?".
   was seen from plus its claimed TCP port. Behind NAT that port
   must be forwarded for leechers to dial it (same caveat as the
   tracker's `-announce`).
-- Bootstrap is still out of band: a brand-new node needs one
-  reachable DHT address to join through (`-dht`, repeatable).
-  After that, routing-table exchange does the rest.
+- Bootstrap is still out of band the first time: a brand-new
+  node needs one reachable DHT address to join through (`-dht`,
+  repeatable). After that, routing-table exchange — and, with
+  `-dht-known`, the saved contact list — does the rest.
 - Small swarms are the target. k = 8 and α = 3 keep lookups to a
   few round trips; this is not a replacement for the mainline
   BitTorrent DHT at internet scale.

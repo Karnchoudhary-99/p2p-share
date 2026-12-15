@@ -3,7 +3,9 @@ package peer
 import (
 	"bytes"
 	"errors"
+	"net"
 	"testing"
+	"time"
 )
 
 func TestBlockRangeRoundTrip(t *testing.T) {
@@ -123,5 +125,94 @@ func TestBlockMessageTypeNames(t *testing.T) {
 	}
 	if MessageType(15).valid() {
 		t.Error("type 15 must stay unknown")
+	}
+}
+
+func TestBlockCapabilityNegotiation(t *testing.T) {
+	// Two current peers both advertise and both see the capability.
+	a, b := pipePair(t)
+	defer a.Close()
+	defer b.Close()
+	if !a.RemoteSupportsBlocks || !b.RemoteSupportsBlocks {
+		t.Error("current peers must see each other's block capability")
+	}
+
+	// A legacy peer sends a handshake with zero reserved bytes: the
+	// exchange still succeeds, but blocks must not be sent to it.
+	root := testRoot(t)
+	idNew, _ := NewPeerID()
+	idOld, _ := NewPeerID()
+	endNew, endOld := net.Pipe()
+	defer endOld.Close()
+	type result struct {
+		conn *Conn
+		err  error
+	}
+	results := make(chan result, 1)
+	go func() {
+		c, err := ExchangeHandshake(endNew, root, idNew, 5*time.Second)
+		results <- result{c, err}
+	}()
+	// Legacy side: write a bare handshake, then read ours and check
+	// the capability bit is the only reserved bit set.
+	go func() {
+		_ = WriteHandshake(endOld, &Handshake{RootHash: root, PeerID: idOld})
+	}()
+	ours, err := ReadHandshake(endOld)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ours.SupportsBlocks() {
+		t.Error("our handshake must advertise blocks")
+	}
+	for i, v := range ours.Reserved {
+		want := byte(0)
+		if i == 0 {
+			want = capabilityBlocks
+		}
+		if v != want {
+			t.Errorf("reserved[%d] = %#x, want %#x", i, v, want)
+		}
+	}
+	r := <-results
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	defer r.conn.Close()
+	if r.conn.RemoteSupportsBlocks {
+		t.Error("legacy peer must not be reported block-capable")
+	}
+}
+
+func TestConnBlockExchange(t *testing.T) {
+	a, b := pipePair(t)
+	defer a.Close()
+	defer b.Close()
+	done := make(chan error, 1)
+	go func() {
+		done <- a.SendBlockRequest(BlockRequest{Index: 2, Begin: 16384, Length: 16384})
+	}()
+	msg, err := b.Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	r, err := msg.BlockRange()
+	if err != nil || r != (BlockRequest{2, 16384, 16384}) {
+		t.Errorf("request = %+v, %v", r, err)
+	}
+	go func() { done <- b.SendBlock(2, 16384, []byte("block-data")) }()
+	msg, err = a.Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	index, begin, data, err := msg.BlockData()
+	if err != nil || index != 2 || begin != 16384 || string(data) != "block-data" {
+		t.Errorf("block = (%d, %d, %q), %v", index, begin, data, err)
 	}
 }

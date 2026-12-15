@@ -3,9 +3,10 @@
 // (bitfield, have, request, piece, ...) over a stream connection.
 //
 // The layout deliberately mirrors the classic BitTorrent peer protocol
-// where that helps familiarity, with two simplifications: pieces are
-// requested and sent whole (no sub-piece blocks), and the swarm identity
-// is the manifest root hash rather than an info-hash.
+// where that helps familiarity, with one simplification: the swarm
+// identity is the manifest root hash rather than an info-hash.
+// Pieces are requested whole by default, or in sub-piece blocks with
+// peers that advertise the block capability in the handshake.
 package peer
 
 import (
@@ -29,8 +30,15 @@ const PeerIDLength = 20
 const RootHashLength = 32
 
 // reservedLength is the size of the reserved/extension bytes in the
-// handshake, kept zero until a feature negotiates a bit here.
+// handshake. Features negotiate a bit here instead of bumping the
+// protocol name: a peer that does not know a bit ignores it, and the
+// sender only uses the feature with peers that advertised it back.
 const reservedLength = 8
+
+// capabilityBlocks is the reserved bit advertising block-level
+// requests (block.go). Byte 0, bit 0; every other reserved bit is
+// still zero and must be ignored on receipt.
+const capabilityBlocks = 0x01
 
 // PeerID identifies one peer instance. It is not an identity or a
 // credential — it exists so a peer can detect a connection to itself
@@ -155,4 +163,17 @@ func (h *Handshake) CheckRoot(expected [RootHashLength]byte) error {
 		return fmt.Errorf("%w: peer has %x, want %x", ErrRootHashMismatch, h.RootHash, expected)
 	}
 	return nil
+}
+
+// SupportsBlocks reports whether this handshake advertised
+// block-level requests. A peer that did not must only be sent
+// whole-piece requests: it would reject block message types as
+// unknown and drop the connection.
+func (h *Handshake) SupportsBlocks() bool {
+	return h.Reserved[0]&capabilityBlocks != 0
+}
+
+// SetSupportsBlocks marks this handshake as block-capable.
+func (h *Handshake) SetSupportsBlocks() {
+	h.Reserved[0] |= capabilityBlocks
 }

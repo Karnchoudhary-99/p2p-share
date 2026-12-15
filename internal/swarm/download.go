@@ -72,6 +72,17 @@ type DownloadOptions struct {
 	// WebSeedTimeout bounds one web-seed piece request.
 	// Default webseed.DefaultTimeout.
 	WebSeedTimeout time.Duration
+	// MaxPeers caps how many peer addresses one Download will dial
+	// in total, counting the starting addresses plus any learned
+	// through peer exchange. Peer exchange is how a download grows
+	// past its starting peers: connected peers gossip other swarm
+	// members' listen addresses, and newly learned ones are dialled
+	// (once each — a failed address is never retried within one
+	// Download) until this cap. Default 50, maximum 200. Explicit
+	// starting addresses are always dialled, even past the cap;
+	// the cap only stops gossip from expanding the swarm further.
+	// Node.ConfigurePeerExchange(false) disables gossip entirely.
+	MaxPeers int
 	// OnProgress, if set, is called after each newly stored wanted
 	// piece with the held and total wanted piece counts. It is
 	// called from peer goroutines and must be safe for concurrent
@@ -95,6 +106,12 @@ func (o DownloadOptions) withDefaults() DownloadOptions {
 	if o.WebSeedWorkers > 32 {
 		o.WebSeedWorkers = 32
 	}
+	if o.MaxPeers <= 0 {
+		o.MaxPeers = 50
+	}
+	if o.MaxPeers > 200 {
+		o.MaxPeers = 200
+	}
 	return o
 }
 
@@ -105,6 +122,20 @@ func (o DownloadOptions) withDefaults() DownloadOptions {
 type download struct {
 	node *Node
 	opts DownloadOptions
+	// ctx is the download's cancellable context, kept so peer
+	// exchange can spawn dials to newly learned peers mid-flight.
+	ctx context.Context
+	// attempted is every address this download has dialled or is
+	// dialling, normalised where possible: peer exchange never
+	// re-dials an address, however often it is gossiped.
+	// activePeers counts live peer goroutines; peersDone closes
+	// when it reaches zero. Both guarded by mu. Spawning happens
+	// only from Download itself or from a live peer goroutine, so
+	// the count can never hit zero while a spawn is still coming.
+	attempted     map[string]bool
+	activePeers   int
+	peersDone     chan struct{}
+	peersDoneOnce sync.Once
 	// wanted is the normalised (sorted, de-duplicated) piece set
 	// this download must end up holding; wantedSet is its lookup
 	// form. For a full download it is every piece.
@@ -167,6 +198,9 @@ type dlPeer struct {
 	// missing piece was in flight from a now-gone peer would sleep
 	// until its silence timeout — a download-wide stall.
 	wake chan struct{}
+	// pexSeen counts peer-exchange messages from this peer, for
+	// the per-connection flood cap. Owned by the peer goroutine.
+	pexSeen int
 }
 
 func (d *download) signalDone() { d.doneOnce.Do(func() { close(d.done) }) }
@@ -213,6 +247,14 @@ func normaliseWanted(total int, wanted []int) ([]int, error) {
 // are announced to the other peers as they land, and requests from
 // dialled peers for pieces we hold are served along the way — a
 // leecher uploads what it has, like any swarm member.
+//
+// The swarm can grow while downloading: peers gossip other members'
+// listen addresses (peer exchange), and newly learned addresses are
+// dialled once each up to DownloadOptions.MaxPeers, as are addresses
+// the node already knew from earlier connections. One starting peer
+// is therefore enough to find the rest of the swarm, with no tracker
+// or DHT. Gossiped addresses are untrusted hints; a bad one costs
+// one failed dial.
 //
 // A piece is requested from at most one peer at a time, except in
 // endgame (see DownloadOptions.NoEndgame), where the last missing
@@ -264,6 +306,9 @@ func (n *Node) Download(ctx context.Context, addrs []string, opts DownloadOption
 	d := &download{
 		node:      n,
 		opts:      opts,
+		ctx:       ctx,
+		attempted: make(map[string]bool),
+		peersDone: make(chan struct{}),
 		wanted:    wanted,
 		wantedSet: wantedSet,
 		picker:    NewPicker(len(n.m.Pieces)),
@@ -317,16 +362,28 @@ func (n *Node) Download(ctx context.Context, addrs []string, opts DownloadOption
 		}
 	}()
 
-	var wg sync.WaitGroup
 	for _, addr := range addrs {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_ = d.runPeer(ctx, addr)
-		}()
+		d.spawnPeer(addr, false)
 	}
-	peersGone := make(chan struct{})
-	go func() { wg.Wait(); close(peersGone) }()
+	// Addresses remembered from earlier connections are as good a
+	// starting point as gossiped ones; dial them too, subject to
+	// the same cap. With peer exchange off, only the explicit
+	// starting addresses are dialled.
+	if n.peerExchangeEnabled() {
+		for _, addr := range n.KnownPeers() {
+			d.spawnPeer(addr, true)
+		}
+	}
+	d.mu.Lock()
+	noneActive := d.activePeers == 0
+	d.mu.Unlock()
+	if noneActive {
+		// No peers at all (web seeds only), or every dial already
+		// failed before we got here. The Once guards against the
+		// last peer goroutine closing it at the same moment.
+		d.peersDoneOnce.Do(func() { close(d.peersDone) })
+	}
+	peersGone := d.peersDone
 
 	webGone := make(chan struct{})
 	if len(seeds) == 0 {
@@ -403,6 +460,44 @@ func (n *Node) Download(ctx context.Context, addrs []string, opts DownloadOption
 	}
 }
 
+// spawnPeer starts a peer goroutine for addr unless this download
+// has already attempted it, the download is finishing, or — for
+// peer-exchange addresses — the MaxPeers cap is reached. Explicit
+// starting addresses (viaPeerExchange false) ignore the cap.
+// It reports whether a goroutine was started.
+func (d *download) spawnPeer(addr string, viaPeerExchange bool) bool {
+	key := addr
+	if normalised, err := peer.NormalizePeerAddr(addr); err == nil {
+		key = normalised
+	}
+	d.mu.Lock()
+	if d.attempted[key] || d.ctx.Err() != nil || d.complete() {
+		d.mu.Unlock()
+		return false
+	}
+	if viaPeerExchange && len(d.attempted) >= d.opts.MaxPeers {
+		d.mu.Unlock()
+		return false
+	}
+	d.attempted[key] = true
+	d.activePeers++
+	d.mu.Unlock()
+	if viaPeerExchange {
+		d.node.recordPeerExchangeDialed()
+	}
+	go func() {
+		_ = d.runPeer(d.ctx, addr)
+		d.mu.Lock()
+		d.activePeers--
+		last := d.activePeers == 0
+		d.mu.Unlock()
+		if last {
+			d.peersDoneOnce.Do(func() { close(d.peersDone) })
+		}
+	}()
+	return true
+}
+
 // runPeer is one dialled peer's loop: handshake, then react to
 // messages — track availability, store pieces, serve requests, and
 // keep the request pipeline full of rarest-first picks.
@@ -440,6 +535,12 @@ func (d *download) runPeer(ctx context.Context, addr string) error {
 	if err := c.SendBitfield(n.st.Bitfield()); err != nil {
 		return err
 	}
+	// Gossip our advertised address and known peers, and remember
+	// this peer as known (passing it on to other connections).
+	// The peer's own snapshot, arriving in reply, is how the
+	// download discovers the rest of the swarm.
+	n.sendPeerExchange(c, addr)
+	n.learnPeers([]string{addr}, c)
 
 	// Recv runs in its own goroutine so the loop can also react to
 	// wake-ups from other peers freeing in-flight pieces. The read
@@ -616,6 +717,25 @@ func (d *download) handle(ctx context.Context, p *dlPeer, msg *peer.Message) err
 			if d.opts.OnProgress != nil && d.wantedSet[index] {
 				d.opts.OnProgress(d.have(), len(d.wanted))
 			}
+		}
+		return nil
+
+	case peer.MsgPeerExchange:
+		p.pexSeen++
+		if p.pexSeen > maxPeerExchangePerConn {
+			return fmt.Errorf("peer %s exceeded %d peer-exchange messages", p.conn.RemoteAddr(), maxPeerExchangePerConn)
+		}
+		fresh, err := n.handlePeerExchange(msg, p.conn)
+		if err != nil {
+			return err
+		}
+		// Dial what we just learned: this is the swarm growing
+		// past its starting peers. spawnPeer de-duplicates,
+		// enforces MaxPeers, and refuses once the download is
+		// complete or cancelled, so gossip can never resurrect a
+		// finished download or dial unboundedly.
+		for _, addr := range fresh {
+			d.spawnPeer(addr, true)
 		}
 		return nil
 

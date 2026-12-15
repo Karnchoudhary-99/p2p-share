@@ -209,11 +209,14 @@ func cmdSeed(args []string, out io.Writer) error {
 	dhtAddr := fs.String("dht-addr", ":0", "UDP address for this seeder's DHT node")
 	maxUp := fs.String("max-upload", "", "upload cap, e.g. 500KB or 2MiB (default unlimited)")
 	maxDown := fs.String("max-download", "", "download cap for pieces received while seeding (default unlimited)")
+	var seedPeers repeatFlag
+	fs.Var(&seedPeers, "peer", "existing swarm peer host:port to connect to outbound (repeatable); peer exchange then introduces both sides to the rest of the swarm")
+	noPEX := fs.Bool("no-pex", false, "disable peer exchange: do not gossip or learn peer addresses")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 2 {
-		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-tracker url] [-dht host:port ...] [-announce host:port] [-dir pieces] <manifest.json> <file|dir>")
+		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-peer host:port ...] [-tracker url] [-dht host:port ...] [-announce host:port] [-no-pex] [-dir pieces] <manifest.json> <file|dir>")
 	}
 	node, err := openNode(fs.Arg(0), *dir)
 	if err != nil {
@@ -234,12 +237,24 @@ func cmdSeed(args []string, out io.Writer) error {
 		m.Name, len(m.Pieces), m.RootHash, ln.Addr())
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	// Peer exchange gossips the address peers should dial, so it
+	// needs the announce address even without a tracker or DHT.
+	announceAddr, err := resolveAnnounceAddr(ln.Addr(), *announce)
+	if err != nil {
+		return err
+	}
+	node.ConfigurePeerExchange(!*noPEX)
+	if err := node.ConfigureAdvertiseAddr(announceAddr); err != nil {
+		return err
+	}
+	// Join an existing swarm outbound if asked. A peer being down
+	// never stops seeding: the connection retries in the
+	// background, and inbound peers are served regardless.
+	for _, peerAddr := range seedPeers {
+		go connectSeedPeer(ctx, out, node, peerAddr)
+	}
 	finishAnnounce := func() {}
 	if *trackerURL != "" || len(dhtBoot) > 0 {
-		announceAddr, err := resolveAnnounceAddr(ln.Addr(), *announce)
-		if err != nil {
-			return err
-		}
 		if *trackerURL != "" {
 			client, err := tracker.NewClient(*trackerURL)
 			if err != nil {
@@ -285,7 +300,32 @@ func cmdSeed(args []string, out io.Writer) error {
 	s := node.Stats()
 	fmt.Fprintf(out, "stopped: uploaded %s, downloaded %s\n",
 		humanBytes(s.Uploaded), humanBytes(s.Downloaded))
+	if s.PeerExchangeLearned > 0 || s.KnownPeers > 0 {
+		fmt.Fprintf(out, "peer exchange: learned %d peer(s), %d known\n",
+			s.PeerExchangeLearned, s.KnownPeers)
+	}
 	return nil
+}
+
+// connectSeedPeer keeps an outbound connection from a seeder to an
+// existing swarm peer, reconnecting after drops. It exists for
+// peer exchange: each side gossips its advertised address and
+// known peers, so two seeders that connect once can introduce
+// every future leecher to both. Failures are reported, never
+// fatal — seeding inbound peers continues either way.
+func connectSeedPeer(ctx context.Context, out io.Writer, node *swarm.Node, addr string) {
+	for {
+		err := node.Connect(ctx, addr)
+		if ctx.Err() != nil {
+			return
+		}
+		fmt.Fprintf(out, "peer %s connection ended: %v (retrying in 5s)\n", addr, err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
+	}
 }
 
 // dht [-addr host:port] runs a standalone DHT node until
@@ -497,11 +537,18 @@ func cmdGet(args []string, out io.Writer) error {
 	noEndgame := fs.Bool("no-endgame", false, "do not duplicate-request the last pieces (saves duplicate traffic)")
 	maxUp := fs.String("max-upload", "", "upload cap while serving pieces during the download, e.g. 500KB (default unlimited)")
 	maxDown := fs.String("max-download", "", "download cap, e.g. 2MiB (default unlimited)")
+	listen := fs.String("listen", "", "also listen on host:port while downloading, so other peers can connect and peer exchange can pass our address on")
+	announce := fs.String("announce", "", "host:port peers should dial for -listen (default: listen address, loopback if wildcard)")
+	noPEX := fs.Bool("no-pex", false, "disable peer exchange: only dial the peers given/discovered, never gossiped ones")
+	maxPeers := fs.Int("max-peers", 0, "cap on peers dialled in total, including peer-exchange discoveries (default 50)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url] [-dht host:port ...] [-webseed url ...] [-only path ...] [-o out] [-dir pieces] <manifest.json|magnet-link>")
+		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url] [-dht host:port ...] [-webseed url ...] [-only path ...] [-listen host:port] [-no-pex] [-max-peers n] [-o out] [-dir pieces] <manifest.json|magnet-link>")
+	}
+	if *maxPeers < 0 {
+		return fmt.Errorf("-max-peers must not be negative")
 	}
 	// Trackers to try for discovery: the flag first, then any hints
 	// embedded in a magnet link.
@@ -539,6 +586,7 @@ func cmdGet(args []string, out io.Writer) error {
 	if err := applyBandwidth(out, node, *maxUp, *maxDown); err != nil {
 		return err
 	}
+	node.ConfigurePeerExchange(!*noPEX)
 	m := node.Manifest()
 	// Resolve the selection before touching the network: a typo'd
 	// -only must fail fast, not after a download.
@@ -603,12 +651,32 @@ func cmdGet(args []string, out io.Writer) error {
 			m.Name, len(node.Store().MissingPieces(wantedOrAll(wanted, len(m.Pieces)))), len(peers), len(webSeeds))
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer stop()
+		if *listen != "" {
+			// Listening while downloading makes this leecher a
+			// full swarm member: others can dial it, request the
+			// pieces it already holds, and learn the rest of the
+			// swarm from its peer-exchange gossip.
+			ln, err := net.Listen("tcp", *listen)
+			if err != nil {
+				return err
+			}
+			announceAddr, err := resolveAnnounceAddr(ln.Addr(), *announce)
+			if err != nil {
+				return err
+			}
+			if err := node.ConfigureAdvertiseAddr(announceAddr); err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "listening on %s while downloading\n", ln.Addr())
+			go func() { _ = node.Serve(ctx, ln) }()
+		}
 		start := time.Now()
 		err := node.Download(ctx, peers, swarm.DownloadOptions{
 			RequestTimeout: *requestTimeout,
 			NoEndgame:      *noEndgame,
 			Wanted:         wanted,
 			WebSeeds:       webSeeds,
+			MaxPeers:       *maxPeers,
 			OnProgress: func(have, total int) {
 				fmt.Fprintf(out, "\r%d/%d pieces", have, total)
 			},
@@ -633,6 +701,10 @@ func cmdGet(args []string, out io.Writer) error {
 		if s.ThrottleWaits > 0 {
 			fmt.Fprintf(out, "bandwidth caps paced %d transfer(s), %s of waiting\n",
 				s.ThrottleWaits, s.ThrottleWait.Round(time.Millisecond))
+		}
+		if s.PeerExchangeLearned > 0 || s.PeerExchangeDialed > 0 {
+			fmt.Fprintf(out, "peer exchange: learned %d peer(s), dialed %d, %d known\n",
+				s.PeerExchangeLearned, s.PeerExchangeDialed, s.KnownPeers)
 		}
 		if s.RequestsTimedOut > 0 || s.EndgameDuplicates > 0 {
 			fmt.Fprintf(out, "scheduling: %d request(s) timed out, %d endgame duplicate(s), %d cancel(s) sent\n",

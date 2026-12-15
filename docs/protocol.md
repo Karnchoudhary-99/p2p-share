@@ -57,6 +57,7 @@ with larger pieces cannot be served until block-level requests exist.
 | 8 | cancel | 4-byte piece index |
 | 9 | metadata-request | — (extension: send the manifest) |
 | 10 | metadata | manifest JSON (extension, see [magnet.md](magnet.md)) |
+| 11 | peer-exchange | length-prefixed `host:port` strings (extension, see [peer-exchange.md](peer-exchange.md)) |
 
 ## Session rules
 

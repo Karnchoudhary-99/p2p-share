@@ -28,6 +28,7 @@ const (
 	// is acceptable, so the answer is self-verifying.
 	MsgMetadataRequest MessageType = 9  // please send the manifest (no payload)
 	MsgMetadata        MessageType = 10 // here is the manifest (payload: manifest JSON)
+	MsgPeerExchange    MessageType = 11 // gossip of other peers' listen addresses (payload: length-prefixed host:port strings)
 )
 
 // String names the message type for logs.
@@ -55,13 +56,15 @@ func (t MessageType) String() string {
 		return "metadata-request"
 	case MsgMetadata:
 		return "metadata"
+	case MsgPeerExchange:
+		return "peer-exchange"
 	default:
 		return fmt.Sprintf("unknown(%d)", byte(t))
 	}
 }
 
 // valid reports whether t is a message type this protocol defines.
-func (t MessageType) valid() bool { return t <= MsgMetadata }
+func (t MessageType) valid() bool { return t <= MsgPeerExchange }
 
 // MaxPayloadSize caps one message's payload. The cap is a memory-safety
 // bound checked before allocating: a hostile or buggy peer announcing a

@@ -63,8 +63,8 @@ func TestMetadataPayloadValidation(t *testing.T) {
 	if err := bad.CheckNoPayload(); !errors.Is(err, ErrMalformedPayload) {
 		t.Fatalf("payload on metadata request err = %v", err)
 	}
-	// The next type past metadata is still unknown on the wire.
-	raw := []byte{0, 0, 0, 1, byte(MsgMetadata) + 1}
+	// The next type past peer-exchange is still unknown on the wire.
+	raw := []byte{0, 0, 0, 1, byte(MsgPeerExchange) + 1}
 	if _, err := ReadMessage(bytes.NewReader(raw)); !errors.Is(err, ErrUnknownMessageType) {
 		t.Fatalf("unknown type err = %v", err)
 	}

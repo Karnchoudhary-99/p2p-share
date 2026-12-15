@@ -145,6 +145,16 @@ func (c *Conn) SendPiece(index int, data []byte) error {
 	return c.Send(msg)
 }
 func (c *Conn) SendMetadataRequest() error { return c.Send(NewMetadataRequest()) }
+
+// SendPeerExchange gossips listen addresses of other swarm members
+// to this peer (see NewPeerExchange for the shape and bounds).
+func (c *Conn) SendPeerExchange(addrs []string) error {
+	msg, err := NewPeerExchange(addrs)
+	if err != nil {
+		return err
+	}
+	return c.Send(msg)
+}
 func (c *Conn) SendMetadata(manifestJSON []byte) error {
 	msg, err := NewMetadata(manifestJSON)
 	if err != nil {

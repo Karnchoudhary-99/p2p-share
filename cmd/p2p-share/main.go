@@ -630,6 +630,25 @@ func (p *repeatFlag) Set(v string) error {
 	return nil
 }
 
+// parseBlockSize parses the -block-size flag: empty means the
+// default, otherwise a byte size in the same notation as the
+// bandwidth flags (16KiB, 32768). Out-of-range values are an error
+// rather than a silent clamp, so a typo cannot quietly change the
+// request pattern.
+func parseBlockSize(v string) (int, error) {
+	if v == "" {
+		return 0, nil
+	}
+	n, err := parseBandwidth(v)
+	if err != nil {
+		return 0, fmt.Errorf("-block-size: %w", err)
+	}
+	if n < 1024 || n > 128*1024 {
+		return 0, fmt.Errorf("-block-size %s is outside 1KiB-128KiB", v)
+	}
+	return int(n), nil
+}
+
 // get -peer host:port [-peer ...] [-only path ...] [-o out]
 // [-dir pieces] <manifest.json> downloads every missing piece
 // rarest-first from the given peers and assembles the file (or, for
@@ -658,6 +677,8 @@ func cmdGet(args []string, out io.Writer) error {
 	listen := fs.String("listen", "", "also listen on host:port while downloading, so other peers can connect and peer exchange can pass our address on")
 	announce := fs.String("announce", "", "host:port peers should dial for -listen (default: listen address, loopback if wildcard)")
 	noPEX := fs.Bool("no-pex", false, "disable peer exchange: only dial the peers given/discovered, never gossiped ones")
+	blockSize := fs.String("block-size", "", "block size for fetching pieces from block-capable peers, e.g. 16KiB (default 16KiB, range 1KiB-128KiB)")
+	noBlocks := fs.Bool("no-blocks", false, "fetch whole pieces only, never block requests (cannot fetch pieces over 16 MiB)")
 	maxPeers := fs.Int("max-peers", 0, "cap on peers dialled in total, including peer-exchange discoveries (default 50)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -667,6 +688,10 @@ func cmdGet(args []string, out io.Writer) error {
 	}
 	if *maxPeers < 0 {
 		return fmt.Errorf("-max-peers must not be negative")
+	}
+	blockBytes, err := parseBlockSize(*blockSize)
+	if err != nil {
+		return err
 	}
 	// Trackers to try for discovery: the flag first, then any hints
 	// embedded in a magnet link.
@@ -792,6 +817,8 @@ func cmdGet(args []string, out io.Writer) error {
 		err := node.Download(ctx, peers, swarm.DownloadOptions{
 			RequestTimeout: *requestTimeout,
 			NoEndgame:      *noEndgame,
+			BlockSize:      blockBytes,
+			NoBlocks:       *noBlocks,
 			Wanted:         wanted,
 			WebSeeds:       webSeeds,
 			MaxPeers:       *maxPeers,
@@ -827,6 +854,10 @@ func cmdGet(args []string, out io.Writer) error {
 		if s.RequestsTimedOut > 0 || s.EndgameDuplicates > 0 {
 			fmt.Fprintf(out, "scheduling: %d request(s) timed out, %d endgame duplicate(s), %d cancel(s) sent\n",
 				s.RequestsTimedOut, s.EndgameDuplicates, s.CancelsSent)
+		}
+		if s.BlocksReceived > 0 || s.BlocksServed > 0 {
+			fmt.Fprintf(out, "blocks: %d received, %d served\n",
+				s.BlocksReceived, s.BlocksServed)
 		}
 	}
 	if sel != nil {

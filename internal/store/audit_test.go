@@ -192,3 +192,48 @@ func TestRepairRemovesOnlyProvenBad(t *testing.T) {
 		t.Fatalf("second repair removed things: %+v", res)
 	}
 }
+
+func TestAuditMalformedPartialHeaders(t *testing.T) {
+	cases := map[string][]byte{
+		"empty":          {},
+		"bad magic":      []byte("XXXXXXXX\x00\x00\x00\x10\x00\x00\x00\x20"),
+		"zero blocksize": append(append([]byte{}, partialMagic...), 0, 0, 0, 0, 0, 0, 0, 32),
+		"wrong piecelen": append(append([]byte{}, partialMagic...), 0, 0, 0, 16, 0, 0, 0, 99),
+	}
+	for name, raw := range cases {
+		t.Run(name, func(t *testing.T) {
+			s, _ := fixture(t)
+			writeStoreFile(t, s, "000001.partial", raw)
+			rep, err := s.Audit()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rep.Partials) != 1 || rep.Partials[0].Usable || rep.Partials[0].Reason == "" {
+				t.Fatalf("partials %+v", rep.Partials)
+			}
+			if rep.Healthy() {
+				t.Fatal("malformed partial reported healthy")
+			}
+		})
+	}
+}
+
+func TestAuditDirectoryPieceAndEmptyManifest(t *testing.T) {
+	s, _ := fixture(t)
+	if err := os.Mkdir(filepath.Join(s.Dir(), "000000.piece"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := s.Audit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Corrupt) != 1 || rep.Corrupt[0].Reason != "not a regular file" {
+		t.Fatalf("corrupt %+v", rep.Corrupt)
+	}
+
+	// A zero-byte file has no pieces: trivially complete, 100%.
+	empty := &AuditReport{TotalPieces: 0}
+	if !empty.Complete() || empty.Percent() != 100 {
+		t.Fatalf("empty report complete %v percent %v", empty.Complete(), empty.Percent())
+	}
+}

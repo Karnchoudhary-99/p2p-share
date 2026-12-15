@@ -87,6 +87,9 @@ func (s *Store) Put(index int, data []byte) error {
 	// Put verified the bytes before writing, so the file now on disk
 	// is known-good at its current stat.
 	s.markVerified(index)
+	// The verified piece supersedes any partial blocks saved for
+	// it; leaving them would waste disk and confuse a later resume.
+	s.DeletePartial(index)
 	return nil
 }
 

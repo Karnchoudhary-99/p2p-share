@@ -40,6 +40,9 @@ missing until each peer can reassemble and verify the whole file.
       (spec: [docs/web-seed.md](docs/web-seed.md))
 - [x] Bandwidth limits: `-max-upload`/`-max-download` token-bucket
       caps shared across all peers (spec: [docs/bandwidth.md](docs/bandwidth.md))
+- [x] Peer exchange: connected peers gossip listen addresses, so
+      one starting peer finds the whole swarm with no tracker or
+      DHT (spec: [docs/peer-exchange.md](docs/peer-exchange.md))
 - [ ] Self-review checklist + public flip
 
 ## Design notes
@@ -114,6 +117,14 @@ missing until each peer can reassemble and verify the whole file.
   `-max-download 2MiB` pace transfers through one token bucket per
   direction, shared across every peer and web seed — uploads wait
   before bytes hit the wire, downloads pace the request pipeline.
+- Discovery can also ride the connections themselves
+  ([docs/peer-exchange.md](docs/peer-exchange.md)): peers gossip
+  listen addresses of other swarm members, a downloader dials
+  newly learned ones (once each, capped by `-max-peers`), and
+  `seed -peer` / `get -listen` make a node reachable for gossip.
+  Gossiped addresses are untrusted hints like tracker results;
+  `-no-pex` turns gossip off entirely for peers that only want
+  to talk to addresses they chose.
 - The wire protocol ([docs/protocol.md](docs/protocol.md)) pins each
   connection to one manifest root hash in the handshake, frames every
   message with a length prefix (zero length = keep-alive), caps
@@ -157,6 +168,11 @@ go run ./cmd/p2p-share dht -addr 127.0.0.1:6882
 go run ./cmd/p2p-share seed -dht 127.0.0.1:6882 examples/hello.manifest.json examples/hello.txt
 go run ./cmd/p2p-share get -dht 127.0.0.1:6882 -o hello-copy.txt examples/hello.manifest.json
 
+# Or let peer exchange find the swarm — one peer is enough.
+# A leecher that listens can introduce the next leecher:
+go run ./cmd/p2p-share get -peer 127.0.0.1:6881 -listen 127.0.0.1:6883 -o hello-copy.txt examples/hello.manifest.json
+go run ./cmd/p2p-share get -peer 127.0.0.1:6883 -o hello-copy2.txt examples/hello.manifest.json
+
 # Or download from a plain web server — no peers at all:
 go run ./cmd/p2p-share get -webseed https://cdn.example.com/hello.txt -o hello-copy.txt examples/hello.manifest.json
 
@@ -167,4 +183,5 @@ bash examples/demo-magnet.sh
 bash examples/demo-dht.sh
 bash examples/demo-webseed.sh
 bash examples/demo-bandwidth.sh
+bash examples/demo-pex.sh
 ```

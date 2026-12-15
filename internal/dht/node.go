@@ -269,13 +269,21 @@ func (n *Node) query(ctx context.Context, addr string, msg *Message) (*Message, 
 
 // Ping checks that the node at addr answers, learning its ID into
 // the routing table. It is how bootstrap nodes are first met,
-// before their IDs are known.
+// before their IDs are known. If the address answers under a
+// different ID than a contact already claiming it (the node
+// restarted, or the address was reused), the old contact is a
+// ghost and is evicted, so it is never saved or retried.
 func (n *Node) Ping(ctx context.Context, addr string) (Contact, error) {
 	resp, err := n.query(ctx, addr, &Message{Type: MsgPing})
 	if err != nil {
 		return Contact{}, err
 	}
 	contact := Contact{ID: resp.SenderID(), Addr: addr}
+	for _, existing := range n.routing.Contacts() {
+		if existing.Addr == addr && existing.ID != contact.ID {
+			n.routing.Remove(existing.ID)
+		}
+	}
 	n.routing.Add(contact)
 	return contact, nil
 }

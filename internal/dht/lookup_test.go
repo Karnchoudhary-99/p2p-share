@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 )
 
 // A small mesh: one bootstrap node everyone joins through, a
@@ -101,5 +102,39 @@ func TestBootstrapAndLookupErrors(t *testing.T) {
 	}
 	if _, err := n.Announce(ctx, root, 6881); err == nil {
 		t.Fatal("announce with empty routing table succeeded")
+	}
+}
+
+func TestBootstrapPrunesDeadKnownNodes(t *testing.T) {
+	node := listenTestNode(t)
+	alive := listenTestNode(t)
+	gone := listenTestNode(t)
+	goneAddr, goneID := gone.Addr(), gone.ID()
+	gone.Close()
+	node.queryTimeout = 300 * time.Millisecond
+	// As loaded from a known-nodes file: one live, one dead.
+	node.routing.addSeen(Contact{ID: alive.ID(), Addr: alive.Addr()}, time.Time{})
+	node.routing.addSeen(Contact{ID: goneID, Addr: goneAddr}, time.Time{})
+	if err := node.Bootstrap(context.Background(), []string{goneAddr, alive.Addr()}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range node.Routing().Contacts() {
+		if c.ID == goneID || c.Addr == goneAddr {
+			t.Fatalf("dead known node survived bootstrap: %v", c)
+		}
+	}
+}
+
+func TestBootstrapAllDeadAndEmpty(t *testing.T) {
+	node := listenTestNode(t)
+	node.queryTimeout = 200 * time.Millisecond
+	if err := node.Bootstrap(context.Background(), nil); err == nil {
+		t.Fatal("bootstrap with no addresses succeeded")
+	}
+	gone := listenTestNode(t)
+	addr := gone.Addr()
+	gone.Close()
+	if err := node.Bootstrap(context.Background(), []string{addr}); err == nil {
+		t.Fatal("bootstrap through only a dead node succeeded")
 	}
 }

@@ -24,21 +24,56 @@ const maxLookupRounds = 32
 // one, then look up this node's own ID so routing tables along
 // the path learn about the newcomer and it learns them. At least
 // one bootstrap node must answer.
+//
+// Pings run in parallel (bounded): the address list may be a
+// known-nodes file full of nodes that have since died, and
+// serialising a query timeout per dead entry would make rejoin
+// take minutes. An address that does not answer has any contact
+// claiming it evicted, so dead entries are pruned from the table
+// — and therefore from the next saved known-nodes file — instead
+// of being retried on every restart. Cancellation evicts nothing.
 func (n *Node) Bootstrap(ctx context.Context, addrs []string) error {
+	if len(addrs) == 0 {
+		return fmt.Errorf("dht bootstrap: no addresses given")
+	}
+	type result struct {
+		addr string
+		err  error
+	}
+	results := make(chan result, len(addrs))
+	sem := make(chan struct{}, refreshPingParallel)
+	var wg sync.WaitGroup
+	for _, addr := range addrs {
+		wg.Add(1)
+		go func(addr string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results <- result{addr, ctx.Err()}
+				return
+			}
+			_, err := n.Ping(ctx, addr)
+			results <- result{addr, err}
+		}(addr)
+	}
+	wg.Wait()
+	close(results)
 	answered := 0
 	var lastErr error
-	for _, addr := range addrs {
-		if _, err := n.Ping(ctx, addr); err != nil {
-			lastErr = err
+	for r := range results {
+		if r.err != nil {
+			lastErr = r.err
+			if ctx.Err() == nil {
+				n.routing.RemoveAddr(r.addr)
+			}
 			continue
 		}
 		answered++
 	}
 	if answered == 0 {
-		if lastErr != nil {
-			return fmt.Errorf("dht bootstrap: no node answered: %w", lastErr)
-		}
-		return fmt.Errorf("dht bootstrap: no addresses given")
+		return fmt.Errorf("dht bootstrap: no node answered: %w", lastErr)
 	}
 	// Populate buckets near our own ID; failure here is not fatal
 	// (the pinged nodes are already usable for lookups).

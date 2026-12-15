@@ -3,6 +3,7 @@ package dht
 import (
 	"fmt"
 	"testing"
+	"time"
 )
 
 func contact(idByte byte, port int) Contact {
@@ -101,5 +102,90 @@ func TestValidateAddr(t *testing.T) {
 		if err := ValidateAddr(bad); err == nil {
 			t.Errorf("ValidateAddr(%q) accepted", bad)
 		}
+	}
+}
+
+func TestRoutingContactsSnapshotSorted(t *testing.T) {
+	table := NewRoutingTable(ID{})
+	for _, b := range []byte{0x30, 0x10, 0x20} {
+		table.Add(contact(b, 7200+int(b)))
+	}
+	got := table.Contacts()
+	if len(got) != 3 {
+		t.Fatalf("contacts len %d", len(got))
+	}
+	for i, want := range []byte{0x10, 0x20, 0x30} {
+		if got[i].ID[IDSize-1] != want {
+			t.Fatalf("contacts[%d] last byte %#x, want %#x (sorted by ID)", i, got[i].ID[IDSize-1], want)
+		}
+	}
+	// The snapshot is a copy: mutating it must not touch the table.
+	got[0].Addr = "127.0.0.1:1"
+	if table.Contacts()[0].Addr == "127.0.0.1:1" {
+		t.Fatal("Contacts snapshot aliases table state")
+	}
+}
+
+func TestRoutingStaleTracksLastSeen(t *testing.T) {
+	table := NewRoutingTable(ID{})
+	now := time.Unix(1_700_000_000, 0)
+	table.now = func() time.Time { return now }
+	table.Add(contact(1, 7301)) // heard from at t0
+	now = now.Add(10 * time.Minute)
+	table.Add(contact(2, 7302)) // heard from at t0+10m
+	// A contact loaded from disk was never verified: zero seen.
+	if !table.addSeen(contact(3, 7303), time.Time{}) {
+		t.Fatal("addSeen rejected")
+	}
+	stale := table.Stale(now.Add(-5 * time.Minute))
+	if len(stale) != 2 {
+		t.Fatalf("stale = %v, want the old and the unverified contact", stale)
+	}
+	// Oldest first: never-verified leads, then the t0 contact.
+	if stale[0].ID != contact(3, 0).ID || stale[1].ID != contact(1, 0).ID {
+		t.Fatalf("stale order = %v", stale)
+	}
+	// Hearing from a stale contact again makes it fresh.
+	now = now.Add(time.Minute)
+	table.Add(contact(1, 7301))
+	if stale := table.Stale(now.Add(-5 * time.Minute)); len(stale) != 1 || stale[0].ID != contact(3, 0).ID {
+		t.Fatalf("stale after re-add = %v", stale)
+	}
+}
+
+func TestRoutingStaleBuckets(t *testing.T) {
+	table := NewRoutingTable(ID{})
+	now := time.Unix(1_700_000_000, 0)
+	table.now = func() time.Time { return now }
+	// contact(1) differs from zero only in the last bit: bucket 255.
+	table.Add(contact(1, 7401))
+	stale := table.StaleBuckets(now.Add(-time.Minute))
+	if len(stale) != 255 {
+		t.Fatalf("stale buckets = %d, want every bucket but 255", len(stale))
+	}
+	for _, idx := range stale {
+		if idx == 255 {
+			t.Fatal("fresh bucket 255 reported stale")
+		}
+	}
+	// Once the only contact ages out, its bucket goes stale too.
+	if got := table.StaleBuckets(now.Add(time.Minute)); len(got) != 256 {
+		t.Fatalf("stale buckets after ageing = %d, want 256", len(got))
+	}
+}
+
+func TestRoutingRemoveAddr(t *testing.T) {
+	table := NewRoutingTable(ID{})
+	table.Add(contact(1, 7801))
+	table.Add(contact(2, 7801)) // same addr, different ID: a ghost pair
+	table.Add(contact(3, 7803))
+	if removed := table.RemoveAddr("127.0.0.1:7801"); removed != 2 {
+		t.Fatalf("removed %d, want 2", removed)
+	}
+	if table.Len() != 1 || table.Contacts()[0].ID != contact(3, 0).ID {
+		t.Fatalf("table after RemoveAddr = %v", table.Contacts())
+	}
+	if removed := table.RemoveAddr("127.0.0.1:9999"); removed != 0 {
+		t.Fatalf("removed %d for unknown addr", removed)
 	}
 }

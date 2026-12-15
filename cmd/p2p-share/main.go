@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"net"
 	"os"
@@ -207,6 +208,7 @@ func cmdSeed(args []string, out io.Writer) error {
 	var dhtBoot repeatFlag
 	fs.Var(&dhtBoot, "dht", "DHT bootstrap node host:port to announce through (repeatable)")
 	dhtAddr := fs.String("dht-addr", ":0", "UDP address for this seeder's DHT node")
+	dhtKnown := fs.String("dht-known", "", "known-nodes file: rejoin the DHT through nodes saved by an earlier run, and save this run's nodes back")
 	maxUp := fs.String("max-upload", "", "upload cap, e.g. 500KB or 2MiB (default unlimited)")
 	maxDown := fs.String("max-download", "", "download cap for pieces received while seeding (default unlimited)")
 	var seedPeers repeatFlag
@@ -216,7 +218,7 @@ func cmdSeed(args []string, out io.Writer) error {
 		return err
 	}
 	if fs.NArg() != 2 {
-		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-peer host:port ...] [-tracker url] [-dht host:port ...] [-announce host:port] [-no-pex] [-dir pieces] <manifest.json> <file|dir>")
+		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-peer host:port ...] [-tracker url] [-dht host:port ...] [-dht-known file] [-announce host:port] [-no-pex] [-dir pieces] <manifest.json> <file|dir>")
 	}
 	node, err := openNode(fs.Arg(0), *dir)
 	if err != nil {
@@ -254,7 +256,7 @@ func cmdSeed(args []string, out io.Writer) error {
 		go connectSeedPeer(ctx, out, node, peerAddr)
 	}
 	finishAnnounce := func() {}
-	if *trackerURL != "" || len(dhtBoot) > 0 {
+	if *trackerURL != "" || len(dhtBoot) > 0 || *dhtKnown != "" {
 		if *trackerURL != "" {
 			client, err := tracker.NewClient(*trackerURL)
 			if err != nil {
@@ -262,7 +264,7 @@ func cmdSeed(args []string, out io.Writer) error {
 			}
 			finishAnnounce = startAnnouncing(ctx, out, client, m.RootHash, announceAddr)
 		}
-		if len(dhtBoot) > 0 {
+		if len(dhtBoot) > 0 || *dhtKnown != "" {
 			_, portStr, err := net.SplitHostPort(announceAddr)
 			if err != nil {
 				return err
@@ -271,7 +273,7 @@ func cmdSeed(args []string, out io.Writer) error {
 			if err != nil {
 				return err
 			}
-			finishDHT := startDHTAnnouncing(ctx, out, *dhtAddr, dhtBoot, m.RootHash, tcpPort)
+			finishDHT := startDHTAnnouncing(ctx, out, *dhtAddr, dhtBoot, *dhtKnown, m.RootHash, tcpPort)
 			prev := finishAnnounce
 			finishAnnounce = func() { finishDHT(); prev() }
 		}
@@ -328,18 +330,31 @@ func connectSeedPeer(ctx context.Context, out io.Writer, node *swarm.Node, addr 
 	}
 }
 
-// dht [-addr host:port] runs a standalone DHT node until
-// interrupted: a bootstrap point other nodes join through and a
-// holder of peer announces. It serves no pieces itself; seeders
-// and leechers run their own short-lived DHT nodes and meet here.
+// dht [-addr host:port] [-bootstrap host:port ...] [-known file]
+// [-refresh 15m] runs a standalone DHT node until interrupted: a
+// bootstrap point other nodes join through and a holder of peer
+// announces. It serves no pieces itself; seeders and leechers run
+// their own short-lived DHT nodes and meet here. With -bootstrap
+// it also joins an existing DHT, with -known it rejoins through
+// nodes saved by an earlier run and saves its table back (on
+// refresh and on shutdown), and every -refresh it pings stale
+// contacts and explores stale buckets so the table it hands to
+// joiners stays alive. -refresh 0 disables periodic refresh.
 func cmdDHT(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("dht", flag.ContinueOnError)
 	addr := fs.String("addr", ":6882", "UDP listen address")
+	var bootstraps repeatFlag
+	fs.Var(&bootstraps, "bootstrap", "existing DHT node host:port to join through (repeatable)")
+	known := fs.String("known", "", "known-nodes file to rejoin through and save back to")
+	refresh := fs.Duration("refresh", dht.DefaultRefreshAge, "routing-table refresh interval (0 disables)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 {
-		return fmt.Errorf("usage: p2p-share dht [-addr host:port]")
+		return fmt.Errorf("usage: p2p-share dht [-addr host:port] [-bootstrap host:port ...] [-known file] [-refresh 15m]")
+	}
+	if *refresh < 0 {
+		return fmt.Errorf("-refresh must not be negative")
 	}
 	node, err := dht.Listen(*addr)
 	if err != nil {
@@ -348,13 +363,97 @@ func cmdDHT(args []string, out io.Writer) error {
 	fmt.Fprintf(out, "dht node %s listening on %s (udp) — Ctrl-C to stop\n", node.ID(), node.Addr())
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	knownAddrs := loadKnownNodes(out, node, *known)
+	if join := mergePeers(bootstraps, knownAddrs); len(join) > 0 {
+		joinCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		if err := node.Bootstrap(joinCtx, join); err != nil {
+			// Still a useful bootstrap point for others even if
+			// the nodes it tried to join through are gone.
+			fmt.Fprintf(out, "dht bootstrap failed (serving anyway): %v\n", err)
+		} else {
+			fmt.Fprintf(out, "joined DHT through %d node(s), %d known\n", len(join), node.Routing().Len())
+		}
+		cancel()
+	}
+	if len(knownAddrs) > 0 {
+		// Verify saved contacts now rather than at the first
+		// refresh tick: dead ones should not be handed to the
+		// first joiners.
+		refreshDHTNode(ctx, out, node)
+	}
+	saveKnownNodes(out, node, *known)
+	if *refresh > 0 {
+		go func() {
+			ticker := time.NewTicker(*refresh)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					refreshDHTNode(ctx, out, node)
+					saveKnownNodes(out, node, *known)
+				}
+			}
+		}()
+	}
 	_ = node.Serve(ctx)
+	saveKnownNodes(out, node, *known)
 	if err := node.Close(); err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "dht stopped: %d known node(s), %d swarm(s) with announced peers\n",
 		node.Routing().Len(), node.Peers().Roots())
 	return nil
+}
+
+// loadKnownNodes folds a known-nodes file into node's routing
+// table and returns the saved addresses to bootstrap through. A
+// missing file is a first run, not an error; a broken one is
+// reported and ignored — discovery must not die over a cache.
+func loadKnownNodes(out io.Writer, node *dht.Node, path string) []string {
+	if path == "" {
+		return nil
+	}
+	added, err := node.LoadKnownNodes(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		fmt.Fprintf(out, "dht known-nodes file %s not found yet (will save on exit)\n", path)
+		return nil
+	}
+	if err != nil {
+		fmt.Fprintf(out, "dht known-nodes file ignored: %v\n", err)
+		return nil
+	}
+	fmt.Fprintf(out, "loaded %d known DHT node(s) from %s\n", added, path)
+	addrs := make([]string, 0, added)
+	for _, c := range node.Routing().Contacts() {
+		addrs = append(addrs, c.Addr)
+	}
+	return addrs
+}
+
+// saveKnownNodes persists node's routing table, reporting (never
+// failing on) errors: the table is a cache for next time.
+func saveKnownNodes(out io.Writer, node *dht.Node, path string) {
+	if path == "" {
+		return
+	}
+	if err := node.SaveKnownNodes(path); err != nil {
+		fmt.Fprintf(out, "dht known-nodes save failed: %v\n", err)
+	}
+}
+
+// refreshDHTNode runs one routing-table refresh and reports it.
+func refreshDHTNode(ctx context.Context, out io.Writer, node *dht.Node) {
+	refreshCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	stats, err := node.Refresh(refreshCtx, dht.DefaultRefreshAge)
+	if err != nil {
+		fmt.Fprintf(out, "dht refresh stopped: %v\n", err)
+		return
+	}
+	fmt.Fprintf(out, "dht refresh: %d checked, %d alive, %d removed, %d replaced, %d bucket(s) explored, %d known\n",
+		stats.Checked, stats.Alive, stats.Removed, stats.Replaced, stats.Buckets, node.Routing().Len())
 }
 
 // dhtReannounceInterval refreshes a seeder's DHT announce well
@@ -370,7 +469,7 @@ const dhtReannounceInterval = 5 * time.Minute
 // first attempt runs synchronously so a seeder that prints
 // "announced to DHT" is actually discoverable. The returned
 // function closes the DHT node.
-func startDHTAnnouncing(ctx context.Context, out io.Writer, listenAddr string, bootstraps []string, rootHash string, tcpPort int) func() {
+func startDHTAnnouncing(ctx context.Context, out io.Writer, listenAddr string, bootstraps []string, knownPath, rootHash string, tcpPort int) func() {
 	root, err := dht.ParseID(rootHash)
 	if err != nil {
 		fmt.Fprintf(out, "dht announce skipped: %v\n", err)
@@ -381,10 +480,21 @@ func startDHTAnnouncing(ctx context.Context, out io.Writer, listenAddr string, b
 		fmt.Fprintf(out, "dht announce failed (seeding continues): %v\n", err)
 		return func() {}
 	}
+	knownAddrs := loadKnownNodes(out, node, knownPath)
+	join := mergePeers(bootstraps, knownAddrs)
+	if len(join) == 0 {
+		// -dht-known with no saved nodes yet and no -dht: there
+		// is nobody to announce to. Say so once, clearly, instead
+		// of a bootstrap error on every tick; seeding continues.
+		fmt.Fprintf(out, "dht announce skipped: no bootstrap nodes and no known nodes saved yet (pass -dht once to populate %s)\n", knownPath)
+	}
 	announceOnce := func() {
+		if len(join) == 0 {
+			return
+		}
 		attemptCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		if err := node.Bootstrap(attemptCtx, bootstraps); err != nil {
+		if err := node.Bootstrap(attemptCtx, join); err != nil {
 			fmt.Fprintf(out, "dht bootstrap failed (seeding continues, will retry): %v\n", err)
 			return
 		}
@@ -395,6 +505,12 @@ func startDHTAnnouncing(ctx context.Context, out io.Writer, listenAddr string, b
 		}
 		fmt.Fprintf(out, "announced to DHT as port %d (%d node(s) accepted, %d known)\n",
 			tcpPort, accepted, node.Routing().Len())
+		// Keep the table honest between announces and the saved
+		// file current: refresh pings only stale contacts, so
+		// this is cheap on the 5-minute tick.
+		if _, err := node.Refresh(attemptCtx, dht.DefaultRefreshAge); err == nil {
+			saveKnownNodes(out, node, knownPath)
+		}
 	}
 	announceOnce()
 	done := make(chan struct{})
@@ -413,6 +529,7 @@ func startDHTAnnouncing(ctx context.Context, out io.Writer, listenAddr string, b
 	}()
 	return func() {
 		node.Close()
+		saveKnownNodes(out, node, knownPath)
 		select {
 		case <-done:
 		case <-time.After(6 * time.Second):
@@ -531,6 +648,7 @@ func cmdGet(args []string, out io.Writer) error {
 	trackerURL := fs.String("tracker", "", "tracker base URL to discover peers from, e.g. http://127.0.0.1:6969")
 	var dhtBoot repeatFlag
 	fs.Var(&dhtBoot, "dht", "DHT bootstrap node host:port to discover peers through (repeatable)")
+	dhtKnown := fs.String("dht-known", "", "known-nodes file: discover through nodes saved by an earlier run, and save this run's nodes back")
 	var webSeeds repeatFlag
 	fs.Var(&webSeeds, "webseed", "http(s) URL hosting the file/stream; pieces are range-fetched and hash-verified (repeatable)")
 	requestTimeout := fs.Duration("request-timeout", 30*time.Second, "free a piece for another peer after this long unanswered")
@@ -545,7 +663,7 @@ func cmdGet(args []string, out io.Writer) error {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url] [-dht host:port ...] [-webseed url ...] [-only path ...] [-listen host:port] [-no-pex] [-max-peers n] [-o out] [-dir pieces] <manifest.json|magnet-link>")
+		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url] [-dht host:port ...] [-dht-known file] [-webseed url ...] [-only path ...] [-listen host:port] [-no-pex] [-max-peers n] [-o out] [-dir pieces] <manifest.json|magnet-link>")
 	}
 	if *maxPeers < 0 {
 		return fmt.Errorf("-max-peers must not be negative")
@@ -566,7 +684,7 @@ func cmdGet(args []string, out io.Writer) error {
 		peers = mergePeers(peers, link.Peers)
 		trackers = mergePeers(trackers, link.Trackers)
 		webSeeds = mergePeers(webSeeds, link.WebSeeds)
-		m, discovered, err := resolveMagnetManifest(out, link, peers, trackers, dhtBoot, *dir)
+		m, discovered, err := resolveMagnetManifest(out, link, peers, trackers, dhtBoot, *dhtKnown, *dir)
 		if err != nil {
 			return err
 		}
@@ -630,8 +748,8 @@ func cmdGet(args []string, out io.Writer) error {
 			peers = mergePeers(peers, discovered)
 		}
 	}
-	if !held && !peersDiscovered && len(dhtBoot) > 0 {
-		discovered, err := discoverFromDHT(dhtBoot, m.RootHash)
+	if !held && !peersDiscovered && (len(dhtBoot) > 0 || *dhtKnown != "") {
+		discovered, err := discoverFromDHT(out, dhtBoot, *dhtKnown, m.RootHash)
 		if err != nil {
 			if len(peers) == 0 && len(webSeeds) == 0 {
 				return err
@@ -644,7 +762,7 @@ func cmdGet(args []string, out io.Writer) error {
 	}
 	if !held {
 		if len(peers) == 0 && len(webSeeds) == 0 {
-			return fmt.Errorf("no peers or web seeds: pass -peer, -tracker, -dht or -webseed (%d pieces are missing)",
+			return fmt.Errorf("no peers or web seeds: pass -peer, -tracker, -dht, -dht-known or -webseed (%d pieces are missing)",
 				len(node.Store().MissingPieces(wantedOrAll(wanted, len(m.Pieces)))))
 		}
 		fmt.Fprintf(out, "downloading %s: %d pieces missing, %d peer(s), %d web seed(s)\n",
@@ -866,7 +984,7 @@ func clampInterval(seconds int) time.Duration {
 // is verified against the link's root hash inside FetchManifest, so
 // no peer can substitute different content. It also returns any
 // tracker-discovered peers so the download can reuse them.
-func resolveMagnetManifest(out io.Writer, link *magnet.Link, peers, trackers, dhtBoot []string, dir string) (*manifest.Manifest, []string, error) {
+func resolveMagnetManifest(out io.Writer, link *magnet.Link, peers, trackers, dhtBoot []string, dhtKnown, dir string) (*manifest.Manifest, []string, error) {
 	storeDir := dir
 	if storeDir == "" {
 		storeDir = filepath.Join(".p2p-share", link.RootHash[:12])
@@ -886,9 +1004,9 @@ func resolveMagnetManifest(out io.Writer, link *magnet.Link, peers, trackers, dh
 		fmt.Fprintf(out, "tracker returned %d peer(s)\n", len(discovered))
 		peers = discovered
 	}
-	if len(peers) == 0 && len(dhtBoot) > 0 {
+	if len(peers) == 0 && (len(dhtBoot) > 0 || dhtKnown != "") {
 		var err error
-		discovered, err = discoverFromDHT(dhtBoot, link.RootHash)
+		discovered, err = discoverFromDHT(out, dhtBoot, dhtKnown, link.RootHash)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -896,7 +1014,7 @@ func resolveMagnetManifest(out io.Writer, link *magnet.Link, peers, trackers, dh
 		peers = discovered
 	}
 	if len(peers) == 0 {
-		return nil, nil, fmt.Errorf("magnet link has no peers or trackers and no manifest is cached; pass -peer, -tracker or -dht")
+		return nil, nil, fmt.Errorf("magnet link has no peers or trackers and no manifest is cached; pass -peer, -tracker, -dht or -dht-known")
 	}
 	fmt.Fprintf(out, "fetching manifest for root %s from %d peer(s)\n", link.RootHash, len(peers))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -914,11 +1032,14 @@ func resolveMagnetManifest(out io.Writer, link *magnet.Link, peers, trackers, dh
 	return m, discovered, nil
 }
 
-// discoverFromDHT joins the DHT through the bootstrap nodes with
-// a short-lived node and looks up who announced rootHash. The
+// discoverFromDHT joins the DHT through the bootstrap nodes —
+// explicit -dht addresses, nodes saved in the known-nodes file,
+// or both — with a short-lived node and looks up who announced
+// rootHash. The table it builds is saved back to the file, so
+// the next run can rejoin with no bootstrap address at all. The
 // addresses come back untrusted, like a tracker's: piece hashes
 // still decide what is accepted.
-func discoverFromDHT(bootstraps []string, rootHash string) ([]string, error) {
+func discoverFromDHT(out io.Writer, bootstraps []string, knownPath, rootHash string) ([]string, error) {
 	root, err := dht.ParseID(rootHash)
 	if err != nil {
 		return nil, err
@@ -928,12 +1049,19 @@ func discoverFromDHT(bootstraps []string, rootHash string) ([]string, error) {
 		return nil, err
 	}
 	defer node.Close()
+	knownAddrs := loadKnownNodes(out, node, knownPath)
+	join := mergePeers(bootstraps, knownAddrs)
+	if len(join) == 0 {
+		return nil, fmt.Errorf("dht discovery: no bootstrap nodes and no known nodes in %q", knownPath)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := node.Bootstrap(ctx, bootstraps); err != nil {
+	if err := node.Bootstrap(ctx, join); err != nil {
 		return nil, err
 	}
-	return node.LookupPeers(ctx, root)
+	peers, err := node.LookupPeers(ctx, root)
+	saveKnownNodes(out, node, knownPath)
+	return peers, err
 }
 
 // discoverFromTrackers tries each tracker in order until one

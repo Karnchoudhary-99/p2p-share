@@ -232,3 +232,22 @@ func TestGetDiscoversSeederViaKnownNodesOnly(t *testing.T) {
 		t.Fatalf("bootstrap node not saved back: %v", saved)
 	}
 }
+
+func TestSeedDHTKnownWithoutNodesExplainsItself(t *testing.T) {
+	var out bytes.Buffer
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	known := filepath.Join(t.TempDir(), "known.json")
+	finish := startDHTAnnouncing(ctx, &out, "127.0.0.1:0", nil, known,
+		strings.Repeat("ab", 32), 6881)
+	cancel() // as Ctrl-C does before finishAnnounce in cmdSeed
+	finish()
+	if !strings.Contains(out.String(), "no bootstrap nodes and no known nodes") {
+		t.Fatalf("output %q", out.String())
+	}
+	// Finishing still saves the (empty) table, so the file the
+	// message points at now exists for next time.
+	if _, err := dht.LoadContacts(known); err != nil {
+		t.Fatalf("known file after finish: %v", err)
+	}
+}

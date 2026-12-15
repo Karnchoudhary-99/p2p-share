@@ -482,7 +482,16 @@ func startDHTAnnouncing(ctx context.Context, out io.Writer, listenAddr string, b
 	}
 	knownAddrs := loadKnownNodes(out, node, knownPath)
 	join := mergePeers(bootstraps, knownAddrs)
+	if len(join) == 0 {
+		// -dht-known with no saved nodes yet and no -dht: there
+		// is nobody to announce to. Say so once, clearly, instead
+		// of a bootstrap error on every tick; seeding continues.
+		fmt.Fprintf(out, "dht announce skipped: no bootstrap nodes and no known nodes saved yet (pass -dht once to populate %s)\n", knownPath)
+	}
 	announceOnce := func() {
+		if len(join) == 0 {
+			return
+		}
 		attemptCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		if err := node.Bootstrap(attemptCtx, join); err != nil {

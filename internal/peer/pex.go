@@ -55,6 +55,19 @@ func NormalizePeerAddr(addr string) (string, error) {
 		}
 		return net.JoinHostPort(ip.String(), strconv.Itoa(port)), nil
 	}
+	// A dotted all-numeric host that is not a valid IP literal
+	// (leading zeros, out-of-range octets) is ambiguous — some
+	// resolvers read it as octal — so it is not gossipable either.
+	numeric := true
+	for _, r := range host {
+		if !(r >= '0' && r <= '9' || r == '.') {
+			numeric = false
+			break
+		}
+	}
+	if numeric {
+		return "", fmt.Errorf("%w: peer address %q has bad host", ErrMalformedPayload, addr)
+	}
 	// Hostname: dot-separated labels of letters, digits and interior
 	// hyphens. One trailing dot (fully-qualified form) is dropped.
 	name := strings.ToLower(strings.TrimSuffix(host, "."))

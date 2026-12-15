@@ -34,6 +34,9 @@ func (d *download) runWebSeedWorker(ctx context.Context, seeds []*webseed.Client
 			}
 		}
 		d.fetchWebPiece(ctx, seeds, start, index)
+		if ctx.Err() != nil {
+			return
+		}
 		if d.complete() {
 			d.signalDone()
 			return
@@ -54,6 +57,20 @@ func (d *download) claimWebPiece() (index int, wait chan struct{}, ok bool) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	// missing was computed before the lock; a piece stored since
+	// (its claim already released) must not be claimed again, or
+	// two workers fetch the same piece and the duplicate lands in
+	// the stats.
+	still := missing[:0]
+	for _, i := range missing {
+		if !d.node.st.Has(i) {
+			still = append(still, i)
+		}
+	}
+	missing = still
+	if len(missing) == 0 {
+		return 0, nil, false
+	}
 	exclude := make(map[int]bool, len(d.inflight)+len(d.webClaims)+len(d.webFailed))
 	for i := range d.inflight {
 		exclude[i] = true
@@ -96,16 +113,25 @@ func (d *download) fetchWebPiece(ctx context.Context, seeds []*webseed.Client, s
 		d.notifyOthers(nil)
 	}()
 
+	// Pace before fetching: unlike a peer piece, which is already
+	// here when we see it, a web-seed fetch is ours to schedule, so
+	// the cap can hold the bytes off the wire entirely. One wait
+	// per piece, not per seed attempt — the piece lands once.
+	if err := n.waitDownload(ctx, int(n.m.Pieces[index].Length)); err != nil {
+		return
+	}
 	var lastErr error
 	for i := range seeds {
 		seed := seeds[(start+i)%len(seeds)]
 		data, err := seed.FetchPiece(ctx, index)
 		if err != nil {
-			lastErr = err
-			n.recordWebSeedFailure()
 			if ctx.Err() != nil {
+				// Cancelled because the download completed (or
+				// the caller gave up): not a seed failure.
 				return
 			}
+			lastErr = err
+			n.recordWebSeedFailure()
 			continue
 		}
 		had := n.st.Has(index)

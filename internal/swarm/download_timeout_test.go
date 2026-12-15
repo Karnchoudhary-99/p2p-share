@@ -395,7 +395,7 @@ func TestDuplicatePieceArrivalReportedOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ {
-		if err := d.handle(p, msg); err != nil {
+		if err := d.handle(context.Background(), p, msg); err != nil {
 			t.Fatalf("handle piece copy %d: %v", i, err)
 		}
 	}

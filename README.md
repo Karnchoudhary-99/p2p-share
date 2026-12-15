@@ -38,6 +38,8 @@ missing until each peer can reassemble and verify the whole file.
       alongside or instead of peers, hash-verified like any piece;
       magnet links carry them as `ws` hints
       (spec: [docs/web-seed.md](docs/web-seed.md))
+- [x] Bandwidth limits: `-max-upload`/`-max-download` token-bucket
+      caps shared across all peers (spec: [docs/bandwidth.md](docs/bandwidth.md))
 - [ ] Self-review checklist + public flip
 
 ## Design notes
@@ -107,6 +109,11 @@ missing until each peer can reassemble and verify the whole file.
   exactly the selected files. The same piece store backs selective
   and full downloads, so widening the selection later resumes
   instead of restarting.
+- A participant can be polite about bandwidth
+  ([docs/bandwidth.md](docs/bandwidth.md)): `-max-upload 500KB` /
+  `-max-download 2MiB` pace transfers through one token bucket per
+  direction, shared across every peer and web seed — uploads wait
+  before bytes hit the wire, downloads pace the request pipeline.
 - The wire protocol ([docs/protocol.md](docs/protocol.md)) pins each
   connection to one manifest root hash in the handshake, frames every
   message with a length prefix (zero length = keep-alive), caps
@@ -159,4 +166,5 @@ bash examples/demo-selective.sh
 bash examples/demo-magnet.sh
 bash examples/demo-dht.sh
 bash examples/demo-webseed.sh
+bash examples/demo-bandwidth.sh
 ```

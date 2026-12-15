@@ -80,6 +80,12 @@ type Node struct {
 	// ConfigureKeepAlive.
 	keepAliveInterval time.Duration
 
+	// upLimit/downLimit cap sustained transfer rates; nil means
+	// unlimited. Guarded by mu; waiters snapshot the pointer so
+	// reconfiguring never disturbs a wait already in progress.
+	upLimit   *rateLimiter
+	downLimit *rateLimiter
+
 	choker *choker
 	// chokeRefs counts the Serve/Download/HandleConn calls keeping
 	// the rechoke loop alive; chokeStop stops it at zero.
@@ -142,6 +148,42 @@ func (n *Node) ConfigureChoking(cfg ChokeConfig) {
 	n.mu.Unlock()
 }
 
+// ConfigureBandwidth caps sustained upload and download rates in
+// bytes per second; zero or negative means unlimited in that
+// direction. The burst allowance is one piece or one second of
+// rate, whichever is larger, so a single piece is never split or
+// delayed by a burst smaller than itself — pacing applies between
+// pieces. Call before Serve or Download; reconfiguring mid-flight
+// replaces the buckets (a fresh burst) from that moment.
+func (n *Node) ConfigureBandwidth(upload, download int64) {
+	burst := func(rate int64) int64 {
+		if n.m.PieceSize > rate {
+			return n.m.PieceSize
+		}
+		return rate
+	}
+	n.mu.Lock()
+	n.upLimit = newRateLimiter(upload, burst(upload))
+	n.downLimit = newRateLimiter(download, burst(download))
+	n.mu.Unlock()
+}
+
+// waitUpload / waitDownload pace one transfer of n bytes against
+// the configured cap, if any.
+func (n *Node) waitUpload(ctx context.Context, bytes int) error {
+	n.mu.Lock()
+	l := n.upLimit
+	n.mu.Unlock()
+	return l.wait(ctx, bytes)
+}
+
+func (n *Node) waitDownload(ctx context.Context, bytes int) error {
+	n.mu.Lock()
+	l := n.downLimit
+	n.mu.Unlock()
+	return l.wait(ctx, bytes)
+}
+
 // ID is this node's peer ID for the session.
 func (n *Node) ID() peer.PeerID { return n.id }
 
@@ -189,7 +231,15 @@ type Stats struct {
 	WebSeedPieces   int64
 	WebSeedBytes    int64
 	WebSeedFailures int64
-	Peers           []PeerStats
+	// UploadLimit/DownloadLimit are the configured caps in
+	// bytes/sec (0 = unlimited). ThrottleWaits counts transfers
+	// the caps made sleep, ThrottleWait their total scheduled
+	// sleep across both directions.
+	UploadLimit   int64
+	DownloadLimit int64
+	ThrottleWaits int64
+	ThrottleWait  time.Duration
+	Peers         []PeerStats
 }
 
 // Stats snapshots transfer totals and per-peer state.
@@ -197,7 +247,12 @@ func (n *Node) Stats() Stats {
 	now := time.Now()
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	upRate, upWaits, upWait := n.upLimit.snapshot()
+	downRate, downWaits, downWait := n.downLimit.snapshot()
 	s := Stats{Uploaded: n.totalUp, Downloaded: n.totalDown,
+		UploadLimit: upRate, DownloadLimit: downRate,
+		ThrottleWaits:     upWaits + downWaits,
+		ThrottleWait:      upWait + downWait,
 		RequestsTimedOut:  n.requestsTimedOut,
 		EndgameDuplicates: n.endgameDuplicates,
 		CancelsSent:       n.cancelsSent,
@@ -512,7 +567,7 @@ func (n *Node) HandleConn(ctx context.Context, raw net.Conn) error {
 			if err != nil {
 				return err
 			}
-			if err := n.servePiece(c, index); err != nil {
+			if err := n.servePiece(ctx, c, index); err != nil {
 				return err
 			}
 		case peer.MsgPiece:
@@ -520,7 +575,7 @@ func (n *Node) HandleConn(ctx context.Context, raw net.Conn) error {
 			if err != nil {
 				return err
 			}
-			if err := n.acceptPiece(c, index, data); err != nil {
+			if err := n.acceptPiece(ctx, c, index, data); err != nil {
 				return err
 			}
 		case peer.MsgMetadataRequest:
@@ -536,6 +591,9 @@ func (n *Node) HandleConn(ctx context.Context, raw net.Conn) error {
 			metadataServed++
 			if metadataServed > maxMetadataPerConn {
 				return fmt.Errorf("peer %s exceeded %d metadata requests", c.RemoteAddr(), maxMetadataPerConn)
+			}
+			if err := n.waitUpload(ctx, len(n.manifestJSON)); err != nil {
+				return err
 			}
 			if err := c.SendMetadata(n.manifestJSON); err != nil {
 				return err
@@ -563,7 +621,7 @@ func (n *Node) HandleConn(ctx context.Context, raw net.Conn) error {
 // piece that fails re-verification is never served. Requests from a
 // peer we are choking are likewise ignored: the choke message
 // already told it not to ask, and answering would defeat tit-for-tat.
-func (n *Node) servePiece(c *peer.Conn, index int) error {
+func (n *Node) servePiece(ctx context.Context, c *peer.Conn, index int) error {
 	n.mu.Lock()
 	st, known := n.peers[c]
 	choked := known && st.choked
@@ -578,6 +636,11 @@ func (n *Node) servePiece(c *peer.Conn, index int) error {
 	if err != nil {
 		return nil // corrupt on disk: behave as if not held
 	}
+	// Pace before sending: the upload cap is a cap on bytes put on
+	// the wire, so the wait must precede the send, not follow it.
+	if err := n.waitUpload(ctx, len(data)); err != nil {
+		return err
+	}
 	if err := c.SendPiece(index, data); err != nil {
 		return err
 	}
@@ -590,7 +653,18 @@ func (n *Node) servePiece(c *peer.Conn, index int) error {
 // stored; the sender is disconnected, since it either does not hold
 // what it claims or is not speaking for this manifest. A newly
 // acquired piece is announced to every other peer.
-func (n *Node) acceptPiece(from *peer.Conn, index int, data []byte) error {
+func (n *Node) acceptPiece(ctx context.Context, from *peer.Conn, index int, data []byte) error {
+	// Verify before pacing: a corrupt piece earns its sender a
+	// disconnect, not a share of the download budget. The bytes
+	// are already on our side of the wire, so the wait paces what
+	// we do next — storing, announcing, and (via the request
+	// pipeline) asking for more.
+	if !n.m.VerifyPiece(index, data) {
+		return fmt.Errorf("reject piece %d from %s: hash mismatch", index, from.RemoteAddr())
+	}
+	if err := n.waitDownload(ctx, len(data)); err != nil {
+		return err
+	}
 	had := n.st.Has(index)
 	if err := n.st.Put(index, data); err != nil {
 		return fmt.Errorf("reject piece %d from %s: %w", index, from.RemoteAddr(), err)

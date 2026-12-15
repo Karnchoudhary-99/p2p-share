@@ -477,7 +477,7 @@ func (d *download) runPeer(ctx context.Context, addr string) error {
 			if r.err != nil {
 				return r.err
 			}
-			if err := d.handle(p, r.msg); err != nil {
+			if err := d.handle(ctx, p, r.msg); err != nil {
 				return err
 			}
 		}
@@ -515,7 +515,7 @@ func (d *download) notifyOthers(except *dlPeer) {
 
 // handle folds one incoming message into the download. Returning an
 // error drops the peer.
-func (d *download) handle(p *dlPeer, msg *peer.Message) error {
+func (d *download) handle(ctx context.Context, p *dlPeer, msg *peer.Message) error {
 	n := d.node
 	switch msg.Type {
 	case peer.MsgBitfield, peer.MsgHave:
@@ -579,6 +579,20 @@ func (d *download) handle(p *dlPeer, msg *peer.Message) error {
 			return err
 		}
 		had := n.st.Has(index)
+		if !had {
+			// Verify before pacing, as in acceptPiece: corrupt
+			// bytes earn a disconnect, not download budget. The
+			// wait then paces storing/announcing and, through
+			// the pipeline refill that follows, asking for more.
+			// A duplicate copy skips the wait — it changes
+			// nothing and must not delay completion.
+			if !n.m.VerifyPiece(index, data) {
+				return fmt.Errorf("reject piece %d from %s: hash mismatch", index, p.conn.RemoteAddr())
+			}
+			if err := n.waitDownload(ctx, len(data)); err != nil {
+				return err
+			}
+		}
 		if err := n.st.Put(index, data); err != nil {
 			// Corrupt or out-of-manifest piece: never stored, and
 			// the sender is dropped — it does not hold what it
@@ -610,7 +624,7 @@ func (d *download) handle(p *dlPeer, msg *peer.Message) error {
 		if err != nil {
 			return err
 		}
-		return n.servePiece(p.conn, index)
+		return n.servePiece(ctx, p.conn, index)
 
 	case peer.MsgCancel:
 		_, err := msg.Index()

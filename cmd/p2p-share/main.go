@@ -7,11 +7,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Karnchoudhary-99/p2p-share/internal/dht"
@@ -205,6 +207,8 @@ func cmdSeed(args []string, out io.Writer) error {
 	var dhtBoot repeatFlag
 	fs.Var(&dhtBoot, "dht", "DHT bootstrap node host:port to announce through (repeatable)")
 	dhtAddr := fs.String("dht-addr", ":0", "UDP address for this seeder's DHT node")
+	maxUp := fs.String("max-upload", "", "upload cap, e.g. 500KB or 2MiB (default unlimited)")
+	maxDown := fs.String("max-download", "", "download cap for pieces received while seeding (default unlimited)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -213,6 +217,9 @@ func cmdSeed(args []string, out io.Writer) error {
 	}
 	node, err := openNode(fs.Arg(0), *dir)
 	if err != nil {
+		return err
+	}
+	if err := applyBandwidth(out, node, *maxUp, *maxDown); err != nil {
 		return err
 	}
 	if err := node.Store().ImportPath(fs.Arg(1)); err != nil {
@@ -388,6 +395,75 @@ func humanBytes(n int64) string {
 	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
+// parseBandwidth parses a rate limit into bytes per second. Plain
+// numbers are bytes/sec; suffixes KB/MB/GB are decimal (1000-based,
+// as ISPs quote them) and KiB/MiB/GiB binary (1024-based). A
+// trailing /s is accepted and ignored, fractions are allowed
+// ("1.5MiB"), and "0" means unlimited. Anything else — negatives,
+// unknown units, overflow — is an error rather than a silent guess,
+// because a mistyped cap that quietly becomes unlimited is exactly
+// the failure the flag exists to prevent.
+func parseBandwidth(v string) (int64, error) {
+	v = strings.TrimSpace(strings.ToLower(v))
+	v = strings.TrimSuffix(v, "/s")
+	if v == "" {
+		return 0, fmt.Errorf("empty bandwidth value")
+	}
+	units := []struct {
+		suffix string
+		mult   float64
+	}{
+		{"kib", 1 << 10}, {"mib", 1 << 20}, {"gib", 1 << 30},
+		{"kb", 1e3}, {"mb", 1e6}, {"gb", 1e9},
+		{"b", 1},
+	}
+	mult := float64(1)
+	num := v
+	for _, u := range units {
+		if strings.HasSuffix(v, u.suffix) {
+			mult = u.mult
+			num = strings.TrimSpace(strings.TrimSuffix(v, u.suffix))
+			break
+		}
+	}
+	f, err := strconv.ParseFloat(num, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, fmt.Errorf("invalid bandwidth %q (want e.g. 500KB, 2MiB, 1048576)", v)
+	}
+	if f < 0 {
+		return 0, fmt.Errorf("bandwidth %q is negative", v)
+	}
+	bytesPerSec := f * mult
+	if bytesPerSec > 1<<62 {
+		return 0, fmt.Errorf("bandwidth %q is implausibly large", v)
+	}
+	return int64(bytesPerSec), nil
+}
+
+// applyBandwidth parses the -max-upload/-max-download flag values
+// and configures the node. Empty means unlimited in that direction.
+// It reports the caps it set so a capped run says so up front.
+func applyBandwidth(out io.Writer, node *swarm.Node, up, down string) error {
+	var upRate, downRate int64
+	var err error
+	if up != "" {
+		if upRate, err = parseBandwidth(up); err != nil {
+			return fmt.Errorf("-max-upload: %w", err)
+		}
+	}
+	if down != "" {
+		if downRate, err = parseBandwidth(down); err != nil {
+			return fmt.Errorf("-max-download: %w", err)
+		}
+	}
+	node.ConfigureBandwidth(upRate, downRate)
+	if upRate > 0 || downRate > 0 {
+		fmt.Fprintf(out, "bandwidth caps: upload %s/s, download %s/s (0 = unlimited)\n",
+			humanBytes(upRate), humanBytes(downRate))
+	}
+	return nil
+}
+
 // repeatFlag collects a repeated string flag (-peer, -only).
 type repeatFlag []string
 
@@ -419,6 +495,8 @@ func cmdGet(args []string, out io.Writer) error {
 	fs.Var(&webSeeds, "webseed", "http(s) URL hosting the file/stream; pieces are range-fetched and hash-verified (repeatable)")
 	requestTimeout := fs.Duration("request-timeout", 30*time.Second, "free a piece for another peer after this long unanswered")
 	noEndgame := fs.Bool("no-endgame", false, "do not duplicate-request the last pieces (saves duplicate traffic)")
+	maxUp := fs.String("max-upload", "", "upload cap while serving pieces during the download, e.g. 500KB (default unlimited)")
+	maxDown := fs.String("max-download", "", "download cap, e.g. 2MiB (default unlimited)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -457,6 +535,9 @@ func cmdGet(args []string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
+	}
+	if err := applyBandwidth(out, node, *maxUp, *maxDown); err != nil {
+		return err
 	}
 	m := node.Manifest()
 	// Resolve the selection before touching the network: a typo'd
@@ -548,6 +629,10 @@ func cmdGet(args []string, out io.Writer) error {
 		if s.WebSeedPieces > 0 || s.WebSeedFailures > 0 {
 			fmt.Fprintf(out, "web seeds: %d piece(s), %s, %d failed fetch(es)\n",
 				s.WebSeedPieces, humanBytes(s.WebSeedBytes), s.WebSeedFailures)
+		}
+		if s.ThrottleWaits > 0 {
+			fmt.Fprintf(out, "bandwidth caps paced %d transfer(s), %s of waiting\n",
+				s.ThrottleWaits, s.ThrottleWait.Round(time.Millisecond))
 		}
 		if s.RequestsTimedOut > 0 || s.EndgameDuplicates > 0 {
 			fmt.Fprintf(out, "scheduling: %d request(s) timed out, %d endgame duplicate(s), %d cancel(s) sent\n",

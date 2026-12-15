@@ -162,3 +162,22 @@ func TestCloseIsIdempotentAndStopsQueries(t *testing.T) {
 		t.Fatal("query on closed node succeeded")
 	}
 }
+
+func TestPingEvictsGhostAtReusedAddress(t *testing.T) {
+	node := listenTestNode(t)
+	real := listenTestNode(t)
+	ghost := contact(88, 0)
+	node.routing.addSeen(Contact{ID: ghost.ID, Addr: real.Addr()}, time.Time{})
+	got, err := node.Ping(context.Background(), real.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != real.ID() {
+		t.Fatalf("ping learned %s, want %s", got.ID, real.ID())
+	}
+	for _, c := range node.Routing().Contacts() {
+		if c.ID == ghost.ID {
+			t.Fatal("ghost contact survived ping")
+		}
+	}
+}

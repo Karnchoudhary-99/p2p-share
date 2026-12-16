@@ -379,6 +379,7 @@ func cmdSeed(args []string, out io.Writer) error {
 		fmt.Fprintf(out, "peer exchange: learned %d peer(s), %d known\n",
 			s.PeerExchangeLearned, s.KnownPeers)
 	}
+	reportInboundRefused(out, s)
 	return nil
 }
 
@@ -1004,6 +1005,7 @@ func cmdGet(args []string, out io.Writer) error {
 			fmt.Fprintf(out, "partial resume: %d block(s) could not be saved for resume\n",
 				s.PartialSaveFailures)
 		}
+		reportInboundRefused(out, s)
 	}
 	contentBytes := m.Size
 	if sel != nil {

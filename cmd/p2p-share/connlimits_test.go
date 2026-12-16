@@ -83,4 +83,7 @@ func TestSeedWithMaxInboundOne(t *testing.T) {
 		t.Fatalf("second client read err = %v, want EOF (refused by -max-inbound 1)", err)
 	}
 	waitDone(t, done, out)
+	if !strings.Contains(out.String(), "inbound limits refused 1 connection(s)") {
+		t.Fatalf("seed summary does not report the refusal:\n%s", out.String())
+	}
 }

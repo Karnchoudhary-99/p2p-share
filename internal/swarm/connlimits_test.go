@@ -156,3 +156,77 @@ func TestOutboundConnectNotCountedAgainstInboundCap(t *testing.T) {
 		t.Fatal("outbound Connect never landed while inbound cap was full")
 	}
 }
+
+func TestStatsReportInboundLimits(t *testing.T) {
+	m, src := fixtureManifest(t, fixtureData(256), 64)
+	node := fixtureNode(t, m, src, nil)
+
+	// Defaults are in force before any configuration.
+	s := node.Stats()
+	if s.MaxInbound != DefaultMaxInbound || s.MaxInboundPerIP != DefaultMaxInboundPerIP {
+		t.Fatalf("default stats caps = %d/%d, want %d/%d",
+			s.MaxInbound, s.MaxInboundPerIP, DefaultMaxInbound, DefaultMaxInboundPerIP)
+	}
+	if s.InboundConnections != 0 || s.InboundRefused != 0 {
+		t.Fatalf("fresh stats inbound=%d refused=%d, want 0/0", s.InboundConnections, s.InboundRefused)
+	}
+
+	node.ConfigureConnectionLimits(ConnectionLimits{MaxInbound: 1, MaxInboundPerIP: -1})
+	addr := serve(t, node)
+	first, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	waitInbound(t, node, 1)
+	second, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	_ = readSome(t, second) // refused: EOF
+
+	s = node.Stats()
+	if s.InboundConnections != 1 || s.MaxInbound != 1 || s.MaxInboundPerIP != 0 || s.InboundRefused != 1 {
+		t.Fatalf("stats inbound=%d caps=%d/%d refused=%d, want 1, 1/0, 1",
+			s.InboundConnections, s.MaxInbound, s.MaxInboundPerIP, s.InboundRefused)
+	}
+}
+
+func TestReconfiguringLimitsWhileServing(t *testing.T) {
+	m, src := fixtureManifest(t, fixtureData(256), 64)
+	node := fixtureNode(t, m, src, nil)
+	node.ConfigureConnectionLimits(ConnectionLimits{MaxInbound: 1, MaxInboundPerIP: -1})
+	addr := serve(t, node)
+
+	first, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	if err := readSome(t, first); err != nil {
+		t.Fatalf("first connection got no handshake bytes: %v", err)
+	}
+	waitInbound(t, node, 1)
+
+	// Raising the cap mid-flight admits the next arrival without
+	// disturbing the connection already held.
+	node.ConfigureConnectionLimits(ConnectionLimits{MaxInbound: 2, MaxInboundPerIP: -1})
+	second, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if err := readSome(t, second); err != nil {
+		t.Fatalf("connection after raising cap got no handshake bytes: %v", err)
+	}
+	waitInbound(t, node, 2)
+	if err := readSome(t, first); err != nil {
+		// first may have more handshake/bitfield bytes queued; a
+		// timeout here only means nothing new arrived, which is
+		// fine — EOF would mean it was dropped.
+		if errors.Is(err, io.EOF) {
+			t.Fatal("existing connection dropped by reconfiguration")
+		}
+	}
+}

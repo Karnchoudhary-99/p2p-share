@@ -573,10 +573,21 @@ func (d *download) spawnPeer(addr string, viaPeerExchange bool) bool {
 // keep the request pipeline full of rarest-first picks.
 func (d *download) runPeer(ctx context.Context, addr string) error {
 	n := d.node
+	// Blocklisted peers are refused before dialling (IP literal)
+	// or before the handshake (hostname resolving into a blocked
+	// network) — however the address was learned: explicit,
+	// tracker, DHT or peer exchange makes no difference.
+	if n.blocked.refuseOutboundHostPort(addr) {
+		return ErrPeerBlocked
+	}
 	dialer := net.Dialer{Timeout: HandshakeTimeout}
 	raw, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return err
+	}
+	if n.blocked.refuseOutboundAddr(raw.RemoteAddr()) {
+		raw.Close()
+		return ErrPeerBlocked
 	}
 	c, err := peer.ExchangeHandshake(raw, n.root, n.id, HandshakeTimeout)
 	if err != nil {

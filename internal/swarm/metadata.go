@@ -7,6 +7,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/Karnchoudhary-99/p2p-share/internal/blocklist"
 	"github.com/Karnchoudhary-99/p2p-share/internal/manifest"
 	"github.com/Karnchoudhary-99/p2p-share/internal/peer"
 )
@@ -29,6 +30,17 @@ const DefaultMetadataTimeout = 15 * time.Second
 // the per-peer timeout both bound the wait, so a silent peer cannot
 // stall bootstrap past timeout.
 func FetchManifest(ctx context.Context, rootHash string, peers []string, timeout time.Duration) (*manifest.Manifest, error) {
+	return FetchManifestWithBlocklist(ctx, rootHash, peers, timeout, nil)
+}
+
+// FetchManifestWithBlocklist is FetchManifest honouring the
+// operator's IP blocklist: a blocked peer is never asked — an IP
+// literal is skipped before dialling, and a hostname that resolves
+// into a blocked network is closed before the handshake. Skipped
+// peers are named in the joined error like any other failure, so
+// "every hint was blocklisted" reads differently from "no peer
+// answered".
+func FetchManifestWithBlocklist(ctx context.Context, rootHash string, peers []string, timeout time.Duration, blocked *blocklist.List) (*manifest.Manifest, error) {
 	if len(peers) == 0 {
 		return nil, errors.New("fetch manifest: no peers to ask")
 	}
@@ -44,7 +56,11 @@ func FetchManifest(ctx context.Context, rootHash string, peers []string, timeout
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		m, err := fetchManifestFrom(ctx, root, rootHash, addr, timeout)
+		if blocked.ContainsHostPort(addr) {
+			errs = append(errs, fmt.Errorf("%s: %w", addr, ErrPeerBlocked))
+			continue
+		}
+		m, err := fetchManifestFrom(ctx, root, rootHash, addr, timeout, blocked)
 		if err == nil {
 			return m, nil
 		}
@@ -53,11 +69,15 @@ func FetchManifest(ctx context.Context, rootHash string, peers []string, timeout
 	return nil, fmt.Errorf("fetch manifest: no peer served it: %w", errors.Join(errs...))
 }
 
-func fetchManifestFrom(ctx context.Context, root [peer.RootHashLength]byte, rootHash, addr string, timeout time.Duration) (*manifest.Manifest, error) {
+func fetchManifestFrom(ctx context.Context, root [peer.RootHashLength]byte, rootHash, addr string, timeout time.Duration, blocked *blocklist.List) (*manifest.Manifest, error) {
 	dialer := net.Dialer{Timeout: timeout}
 	raw, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
+	}
+	if blocked.ContainsAddr(raw.RemoteAddr()) {
+		raw.Close()
+		return nil, ErrPeerBlocked
 	}
 	// One deadline for handshake + answer; ctx cancellation closes
 	// the connection outright so a blocked Recv cannot outlive it.

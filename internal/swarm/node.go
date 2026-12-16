@@ -649,7 +649,15 @@ func (n *Node) Serve(ctx context.Context, ln net.Listener) error {
 // that connects and stays silent still occupies (and is bounded
 // by) the caps; a connection over the cap is closed unhandshaken
 // and HandleConn returns ErrTooManyInboundConnections.
+//
+// A blocklisted remote address is refused even earlier — before
+// the slot reservation, so blocked arrivals cannot crowd honest
+// peers out of the caps — and HandleConn returns ErrPeerBlocked.
 func (n *Node) HandleConn(ctx context.Context, raw net.Conn) error {
+	if n.blocked.refuseInbound(raw.RemoteAddr()) {
+		raw.Close()
+		return ErrPeerBlocked
+	}
 	release, ok := n.inbound.reserve(raw.RemoteAddr())
 	if !ok {
 		raw.Close()
@@ -673,10 +681,19 @@ func (n *Node) HandleConn(ctx context.Context, raw net.Conn) error {
 // swarm. A downloading node should use Download instead, which
 // also schedules piece requests.
 func (n *Node) Connect(ctx context.Context, addr string) error {
+	// A blocklisted peer is never dialled (IP literal) and never
+	// handshaken (hostname that resolved into a blocked network).
+	if n.blocked.refuseOutboundHostPort(addr) {
+		return fmt.Errorf("connect %s: %w", addr, ErrPeerBlocked)
+	}
 	dialer := net.Dialer{Timeout: HandshakeTimeout}
 	raw, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return err
+	}
+	if n.blocked.refuseOutboundAddr(raw.RemoteAddr()) {
+		raw.Close()
+		return fmt.Errorf("connect %s: %w", addr, ErrPeerBlocked)
 	}
 	c, err := peer.ExchangeHandshake(raw, n.root, n.id, HandshakeTimeout)
 	if err != nil {

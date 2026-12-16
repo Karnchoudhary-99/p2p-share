@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"net"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -9,6 +12,11 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Karnchoudhary-99/p2p-share/internal/manifest"
+	"github.com/Karnchoudhary-99/p2p-share/internal/store"
+	"github.com/Karnchoudhary-99/p2p-share/internal/swarm"
+	"github.com/Karnchoudhary-99/p2p-share/internal/tracker"
 )
 
 // syncBuffer is an io.Writer safe for a command running in a
@@ -229,5 +237,110 @@ func TestSeedGoalFlagsRejected(t *testing.T) {
 		if !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("args %v: error %q does not name %s", tc.args, err, tc.want)
 		}
+	}
+}
+
+// get -seed-after announces itself to the tracker it discovered
+// through, as a complete peer, and withdraws (stopped event) when
+// the goal fires — the tracker must not keep sending leechers to a
+// node that has stopped seeding.
+func TestGetSeedAfterAnnouncesAndWithdrawsFromTracker(t *testing.T) {
+	dir, src, man, _ := seedGoalFixture(t)
+	m, seedAddr, cancel := startSeeder(t, dir, src, man)
+	defer cancel()
+
+	registry := tracker.NewRegistry(0, 0)
+	trackerSrv := httptest.NewServer(tracker.Handler(registry))
+	defer trackerSrv.Close()
+	client, err := tracker.NewClient(trackerSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Announce(context.Background(), tracker.Announce{
+		RootHash: m.RootHash, Addr: seedAddr,
+		Event: tracker.EventStarted, Complete: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out := &syncBuffer{}
+	dest := filepath.Join(dir, "got.txt")
+	done := runAsync([]string{"get", "-tracker", trackerSrv.URL, "-no-pex",
+		"-seed-after", "-seed-time", "2s", "-listen", "127.0.0.1:0",
+		"-dir", filepath.Join(dir, "pieces"), "-o", dest, man}, out)
+	waitForOutput(t, out, "announced to tracker as")
+	if _, peers := registry.Stats(); peers != 2 {
+		t.Fatalf("tracker peers during seeding = %d, want 2 (seeder + seed-after)", peers)
+	}
+	waitDone(t, done, out)
+	if _, peers := registry.Stats(); peers != 1 {
+		t.Fatalf("tracker peers after goal = %d, want 1 (seed-after withdrew)", peers)
+	}
+	if !strings.Contains(out.String(), "seed goal reached (time)") {
+		t.Fatalf("seed-after did not stop on time:\n%s", out.String())
+	}
+}
+
+// With -only, the seed-after ratio is against the selected bytes,
+// not the whole tree: the banner's byte target proves it.
+func TestGetSeedAfterSelectiveRatioBasis(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "album")
+	files := map[string][]byte{
+		"big.bin":   bytes.Repeat([]byte("b"), 12800),
+		"small.txt": bytes.Repeat([]byte("s"), 1280),
+	}
+	for rel, data := range files {
+		if err := os.MkdirAll(root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, rel), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	man := filepath.Join(dir, "album.manifest.json")
+	var out bytes.Buffer
+	if err := run([]string{"manifest", "-piece-size", "128", "-o", man, root}, &out); err != nil {
+		t.Fatal(err)
+	}
+	m, err := manifest.Load(man)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedStore, err := store.Open(filepath.Join(dir, "seed-pieces"), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seedStore.ImportPath(root); err != nil {
+		t.Fatal(err)
+	}
+	seeder, err := swarm.New(m, seedStore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = seeder.Serve(ctx, ln) }()
+
+	seedOut := &syncBuffer{}
+	dest := filepath.Join(dir, "partial")
+	done := runAsync([]string{"get", "-peer", ln.Addr().String(), "-no-pex",
+		"-only", "small.txt",
+		"-seed-after", "-until-ratio", "1", "-seed-time", "300ms",
+		"-listen", "127.0.0.1:0",
+		"-dir", filepath.Join(dir, "pieces"), "-o", dest, man}, seedOut)
+	waitDone(t, done, seedOut)
+	got := seedOut.String()
+	// Selected 1280 bytes at ratio 1: target 1.2 KiB, not the
+	// whole tree's 13.8 KiB.
+	if !strings.Contains(got, "until ratio 1.00 (upload 1.2 KiB) or 300ms") {
+		t.Fatalf("selective ratio basis wrong:\n%s", got)
+	}
+	if data, err := os.ReadFile(filepath.Join(dest, "small.txt")); err != nil || !bytes.Equal(data, files["small.txt"]) {
+		t.Fatalf("selected file mismatch: %v", err)
 	}
 }

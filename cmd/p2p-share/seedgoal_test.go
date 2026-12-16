@@ -272,7 +272,7 @@ func TestGetSeedAfterAnnouncesAndWithdrawsFromTracker(t *testing.T) {
 	done := runAsync([]string{"get", "-tracker", trackerSrv.URL, "-no-pex",
 		"-seed-after", "-seed-time", "2s", "-listen", "127.0.0.1:0",
 		"-dir", filepath.Join(dir, "pieces"), "-o", dest, man}, out)
-	waitForOutput(t, out, "announced to tracker as")
+	waitForOutput(t, out, "announced to tracker "+trackerSrv.URL+" as")
 	if _, peers := registry.Stats(); peers != 2 {
 		t.Fatalf("tracker peers during seeding = %d, want 2 (seeder + seed-after)", peers)
 	}

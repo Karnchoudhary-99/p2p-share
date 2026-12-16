@@ -68,6 +68,10 @@ missing until each peer can reassemble and verify the whole file.
       gracefully on their own, and `get -seed-after` keeps serving
       after the download until its goal
       (spec: [docs/seed-goals.md](docs/seed-goals.md))
+- [x] Multiple trackers: `-tracker` repeatable on `seed`/`get`,
+      seeders announce to all, leechers ask all and merge the
+      peer lists, one dead tracker hides nobody
+      (spec: [docs/multi-tracker.md](docs/multi-tracker.md))
 - [ ] Self-review checklist + public flip
 
 ## Design notes
@@ -113,6 +117,11 @@ missing until each peer can reassemble and verify the whole file.
   piece hashes still decide what is accepted — and optional: direct
   `-peer` connections work with no tracker at all, and a tracker
   outage never stops a seeder or a download that has explicit peers.
+  `-tracker` repeats: seeders announce to every tracker named
+  and leechers ask every tracker and merge the answers
+  ([docs/multi-tracker.md](docs/multi-tracker.md)), so a swarm
+  split across trackers — or one tracker down — still finds
+  itself.
 - A swarm need not die when its seeders go offline
   ([docs/web-seed.md](docs/web-seed.md)): `get -webseed <url>`
   range-fetches pieces from a plain HTTP server hosting the file

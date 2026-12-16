@@ -65,6 +65,11 @@ piece is SHA-256-verified against the manifest before it is stored
 (see [protocol.md](protocol.md)). Clients additionally drop any
 returned "peer" that is not a dialable `host:port`.
 
+`-tracker` is repeatable on both `seed` and `get`: a seeder
+announces to every tracker named, a leecher asks every tracker
+and merges the peer lists, and one tracker being down never
+hides the others (see [multi-tracker.md](multi-tracker.md)).
+
 A tracker outage is not fatal either: `seed` keeps serving direct
 `-peer` connections and retries announces, and `get` falls back to
 its `-peer` list when discovery fails.

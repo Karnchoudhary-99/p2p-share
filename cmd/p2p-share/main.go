@@ -225,7 +225,8 @@ func cmdSeed(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("seed", flag.ContinueOnError)
 	addr := fs.String("addr", ":6881", "listen address")
 	dir := fs.String("dir", "", "piece store directory (default .p2p-share/<root>)")
-	trackerURL := fs.String("tracker", "", "tracker base URL to announce to, e.g. http://127.0.0.1:6969")
+	var trackerURLs repeatFlag
+	fs.Var(&trackerURLs, "tracker", "tracker base URL to announce to, e.g. http://127.0.0.1:6969 (repeatable; announces to all)")
 	announce := fs.String("announce", "", "host:port peers should dial (default: listen address, loopback if wildcard)")
 	var dhtBoot repeatFlag
 	fs.Var(&dhtBoot, "dht", "DHT bootstrap node host:port to announce through (repeatable)")
@@ -243,9 +244,15 @@ func cmdSeed(args []string, out io.Writer) error {
 		return err
 	}
 	if fs.NArg() != 2 {
-		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-peer host:port ...] [-tracker url] [-dht host:port ...] [-dht-known file] [-announce host:port] [-no-pex] [-trusted-key hex ...] [-until-ratio n] [-seed-time d] [-dir pieces] <manifest.json> <file|dir>")
+		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-peer host:port ...] [-tracker url ...] [-dht host:port ...] [-dht-known file] [-announce host:port] [-no-pex] [-trusted-key hex ...] [-until-ratio n] [-seed-time d] [-dir pieces] <manifest.json> <file|dir>")
 	}
 	if err := goalFlags.check(); err != nil {
+		return err
+	}
+	// A typo'd tracker fails before the import and listen, not
+	// after seeding has started announcing nowhere.
+	trackers, err := normalizeTrackers(trackerURLs)
+	if err != nil {
 		return err
 	}
 	node, err := openNode(fs.Arg(0), *dir)
@@ -295,13 +302,9 @@ func cmdSeed(args []string, out io.Writer) error {
 		go connectSeedPeer(ctx, serveCtx, out, node, peerAddr)
 	}
 	finishAnnounce := func() {}
-	if *trackerURL != "" || len(dhtBoot) > 0 || *dhtKnown != "" {
-		if *trackerURL != "" {
-			client, err := tracker.NewClient(*trackerURL)
-			if err != nil {
-				return err
-			}
-			finishAnnounce = startAnnouncing(ctx, out, client, m.RootHash, announceAddr)
+	if len(trackers) > 0 || len(dhtBoot) > 0 || *dhtKnown != "" {
+		if len(trackers) > 0 {
+			finishAnnounce = startAnnouncingAll(ctx, out, trackers, m.RootHash, announceAddr)
 		}
 		if len(dhtBoot) > 0 || *dhtKnown != "" {
 			_, portStr, err := net.SplitHostPort(announceAddr)
@@ -733,7 +736,8 @@ func cmdGet(args []string, out io.Writer) error {
 	fs.Var(&only, "only", "file or directory to download from a multi-file manifest (repeatable; default: everything)")
 	output := fs.String("o", "", "output path (default the manifest's file name)")
 	dir := fs.String("dir", "", "piece store directory (default .p2p-share/<root>)")
-	trackerURL := fs.String("tracker", "", "tracker base URL to discover peers from, e.g. http://127.0.0.1:6969")
+	var trackerURLs repeatFlag
+	fs.Var(&trackerURLs, "tracker", "tracker base URL to discover peers from, e.g. http://127.0.0.1:6969 (repeatable; all are asked and peers merged)")
 	var dhtBoot repeatFlag
 	fs.Var(&dhtBoot, "dht", "DHT bootstrap node host:port to discover peers through (repeatable)")
 	dhtKnown := fs.String("dht-known", "", "known-nodes file: discover through nodes saved by an earlier run, and save this run's nodes back")
@@ -759,7 +763,7 @@ func cmdGet(args []string, out io.Writer) error {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url] [-dht host:port ...] [-dht-known file] [-webseed url ...] [-only path ...] [-sequential] [-listen host:port] [-no-pex] [-max-peers n] [-trusted-key hex ...] [-seed-after [-until-ratio n] [-seed-time d]] [-o out] [-dir pieces] <manifest.json|magnet-link>")
+		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url ...] [-dht host:port ...] [-dht-known file] [-webseed url ...] [-only path ...] [-sequential] [-listen host:port] [-no-pex] [-max-peers n] [-trusted-key hex ...] [-seed-after [-until-ratio n] [-seed-time d]] [-o out] [-dir pieces] <manifest.json|magnet-link>")
 	}
 	if *maxPeers < 0 {
 		return fmt.Errorf("-max-peers must not be negative")
@@ -774,11 +778,13 @@ func cmdGet(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	// Trackers to try for discovery: the flag first, then any hints
-	// embedded in a magnet link.
-	var trackers []string
-	if *trackerURL != "" {
-		trackers = append(trackers, *trackerURL)
+	// Trackers to try for discovery: the flags first (validated
+	// now, so a typo fails before any network work), then any
+	// hints embedded in a magnet link. All of them are asked and
+	// their peer lists merged; see discoverFromTrackers.
+	trackers, err := normalizeTrackers(trackerURLs)
+	if err != nil {
+		return err
 	}
 	peersDiscovered := false
 	var node *swarm.Node
@@ -788,7 +794,7 @@ func cmdGet(args []string, out io.Writer) error {
 			return err
 		}
 		peers = mergePeers(peers, link.Peers)
-		trackers = mergePeers(trackers, link.Trackers)
+		trackers = dedupeTrackers(append(trackers, link.Trackers...))
 		webSeeds = mergePeers(webSeeds, link.WebSeeds)
 		if link.TrustedKey != "" {
 			// The link pins its publisher: enforce it alongside
@@ -851,7 +857,7 @@ func cmdGet(args []string, out io.Writer) error {
 		}
 	}
 	if !held && !peersDiscovered && len(trackers) > 0 {
-		discovered, err := discoverFromTrackers(trackers, m.RootHash)
+		discovered, err := discoverFromTrackers(out, trackers, m.RootHash)
 		if err != nil {
 			if len(peers) == 0 && len(webSeeds) == 0 {
 				return err
@@ -1102,11 +1108,11 @@ func startAnnouncing(ctx context.Context, out io.Writer, client *tracker.Client,
 		RootHash: rootHash, Addr: addr, Event: tracker.EventStarted, Complete: true,
 	})
 	if err != nil {
-		fmt.Fprintf(out, "tracker announce failed (seeding continues, will retry): %v\n", err)
+		fmt.Fprintf(out, "tracker %s announce failed (seeding continues, will retry): %v\n", client.BaseURL, err)
 	} else {
 		interval = clampInterval(resp.IntervalSeconds)
-		fmt.Fprintf(out, "announced to tracker as %s (%d complete, %d incomplete in swarm)\n",
-			addr, resp.Complete, resp.Incomplete)
+		fmt.Fprintf(out, "announced to tracker %s as %s (%d complete, %d incomplete in swarm)\n",
+			client.BaseURL, addr, resp.Complete, resp.Incomplete)
 	}
 	go func() {
 		defer close(done)
@@ -1125,7 +1131,7 @@ func startAnnouncing(ctx context.Context, out io.Writer, client *tracker.Client,
 				if _, err := client.Announce(ctx, tracker.Announce{
 					RootHash: rootHash, Addr: addr, Complete: true,
 				}); err != nil && ctx.Err() == nil {
-					fmt.Fprintf(out, "tracker re-announce failed (will retry): %v\n", err)
+					fmt.Fprintf(out, "tracker %s re-announce failed (will retry): %v\n", client.BaseURL, err)
 				}
 			}
 		}
@@ -1177,7 +1183,7 @@ func resolveMagnetManifest(out io.Writer, link *magnet.Link, peers, trackers, dh
 	var discovered []string
 	if len(peers) == 0 && len(trackers) > 0 {
 		var err error
-		discovered, err = discoverFromTrackers(trackers, link.RootHash)
+		discovered, err = discoverFromTrackers(out, trackers, link.RootHash)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1247,20 +1253,6 @@ func discoverFromDHT(out io.Writer, bootstraps []string, knownPath, rootHash str
 	peers, err := node.LookupPeers(ctx, root)
 	saveKnownNodes(out, node, knownPath)
 	return peers, err
-}
-
-// discoverFromTrackers tries each tracker in order until one
-// answers; a dead tracker must not hide a live one later in a link.
-func discoverFromTrackers(trackers []string, rootHash string) ([]string, error) {
-	var lastErr error
-	for _, tr := range trackers {
-		peers, err := discoverPeers(tr, rootHash)
-		if err == nil {
-			return peers, nil
-		}
-		lastErr = err
-	}
-	return nil, lastErr
 }
 
 // discoverPeers asks a tracker which peers serve rootHash. The

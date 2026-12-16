@@ -240,13 +240,17 @@ func cmdSeed(args []string, out io.Writer) error {
 	var trustedKeys repeatFlag
 	fs.Var(&trustedKeys, "trusted-key", "publisher public key (hex) the manifest must be signed by (repeatable)")
 	goalFlags := registerSeedGoalFlags(fs)
+	connLimits := registerConnLimitFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 2 {
-		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-peer host:port ...] [-tracker url ...] [-dht host:port ...] [-dht-known file] [-announce host:port] [-no-pex] [-trusted-key hex ...] [-until-ratio n] [-seed-time d] [-dir pieces] <manifest.json> <file|dir>")
+		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-peer host:port ...] [-tracker url ...] [-dht host:port ...] [-dht-known file] [-announce host:port] [-no-pex] [-trusted-key hex ...] [-until-ratio n] [-seed-time d] [-max-inbound n] [-max-inbound-per-ip n] [-dir pieces] <manifest.json> <file|dir>")
 	}
 	if err := goalFlags.check(); err != nil {
+		return err
+	}
+	if err := connLimits.check(); err != nil {
 		return err
 	}
 	// A typo'd tracker fails before the import and listen, not
@@ -265,6 +269,7 @@ func cmdSeed(args []string, out io.Writer) error {
 	if err := applyBandwidth(out, node, *maxUp, *maxDown); err != nil {
 		return err
 	}
+	connLimits.apply(out, node)
 	if err := node.Store().ImportPath(fs.Arg(1)); err != nil {
 		return err
 	}

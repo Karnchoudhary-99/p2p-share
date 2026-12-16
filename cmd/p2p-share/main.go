@@ -986,6 +986,9 @@ func cmdGet(args []string, out io.Writer) error {
 		})
 		fmt.Fprintln(out)
 		if err != nil {
+			// A download that failed because every peer was
+			// blocklisted should say so, not just fail.
+			reportBlocked(out, node.Stats())
 			return err
 		}
 		s := node.Stats()

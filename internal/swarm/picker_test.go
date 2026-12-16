@@ -83,3 +83,47 @@ func TestPickerForgetAndBounds(t *testing.T) {
 		t.Fatalf("Pick = %d, want rarer piece 2", got)
 	}
 }
+
+func TestPickerSequentialPicksLowest(t *testing.T) {
+	p := NewPickerWithStrategy(6, Sequential)
+	if p.Strategy() != Sequential || p.Strategy().String() != "sequential" {
+		t.Fatalf("strategy = %v, want sequential", p.Strategy())
+	}
+	// Availability says piece 5 is rarest and piece 2 is everywhere;
+	// sequential ignores that and takes the lowest candidate.
+	p.Observe(5)
+	for i := 0; i < 4; i++ {
+		p.Observe(2)
+	}
+	if got, ok := p.Pick([]int{5, 2, 4}, nil); !ok || got != 2 {
+		t.Fatalf("Pick = %d, %v; want lowest candidate 2", got, ok)
+	}
+	// In-flight pieces are skipped, so a pipeline fills in order.
+	if got, ok := p.Pick([]int{5, 2, 4}, map[int]bool{2: true}); !ok || got != 4 {
+		t.Fatalf("Pick excluding 2 = %d, %v; want 4", got, ok)
+	}
+	// A gap in what peers claim is not a stall: the lowest offered
+	// piece wins even when lower pieces are unheld.
+	if got, ok := p.Pick([]int{5, 3}, nil); !ok || got != 3 {
+		t.Fatalf("Pick with gap = %d, %v; want 3", got, ok)
+	}
+	if _, ok := p.Pick([]int{-1, 99}, nil); ok {
+		t.Fatal("sequential Pick accepted only out-of-range candidates")
+	}
+	if _, ok := p.Pick([]int{1}, map[int]bool{1: true}); ok {
+		t.Fatal("sequential Pick with everything excluded succeeded")
+	}
+}
+
+func TestPickerStrategyDefaultsToRarestFirst(t *testing.T) {
+	if got := NewPicker(3).Strategy(); got != RarestFirst {
+		t.Fatalf("NewPicker strategy = %v, want rarest-first", got)
+	}
+	// An unrecognised strategy value must not change the default.
+	if got := NewPickerWithStrategy(3, Strategy(99)).Strategy(); got != RarestFirst {
+		t.Fatalf("unknown strategy = %v, want rarest-first", got)
+	}
+	if RarestFirst.String() != "rarest-first" {
+		t.Fatalf("RarestFirst.String() = %q", RarestFirst.String())
+	}
+}

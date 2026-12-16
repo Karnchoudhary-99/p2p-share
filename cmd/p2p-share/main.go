@@ -764,16 +764,20 @@ func cmdGet(args []string, out io.Writer) error {
 	fs.Var(&trustedKeys, "trusted-key", "publisher public key (hex) the manifest must be signed by (repeatable); a magnet link's x.pk pin is always enforced")
 	seedAfter := fs.Bool("seed-after", false, "keep seeding after the download completes, until -until-ratio/-seed-time or Ctrl-C (listens on -listen, default :6881)")
 	goalFlags := registerSeedGoalFlags(fs)
+	connLimits := registerConnLimitFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url ...] [-dht host:port ...] [-dht-known file] [-webseed url ...] [-only path ...] [-sequential] [-listen host:port] [-no-pex] [-max-peers n] [-trusted-key hex ...] [-seed-after [-until-ratio n] [-seed-time d]] [-o out] [-dir pieces] <manifest.json|magnet-link>")
+		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url ...] [-dht host:port ...] [-dht-known file] [-webseed url ...] [-only path ...] [-sequential] [-listen host:port] [-no-pex] [-max-peers n] [-trusted-key hex ...] [-seed-after [-until-ratio n] [-seed-time d]] [-max-inbound n] [-max-inbound-per-ip n] [-o out] [-dir pieces] <manifest.json|magnet-link>")
 	}
 	if *maxPeers < 0 {
 		return fmt.Errorf("-max-peers must not be negative")
 	}
 	if err := goalFlags.check(); err != nil {
+		return err
+	}
+	if err := connLimits.check(); err != nil {
 		return err
 	}
 	if goalFlags.set() && !*seedAfter {
@@ -826,6 +830,9 @@ func cmdGet(args []string, out io.Writer) error {
 	if err := applyBandwidth(out, node, *maxUp, *maxDown); err != nil {
 		return err
 	}
+	// The caps guard the -listen socket while downloading and
+	// keep guarding it through -seed-after: same node, same caps.
+	connLimits.apply(out, node)
 	node.ConfigurePeerExchange(!*noPEX)
 	m := node.Manifest()
 	if err := enforceTrusted(out, m, trustedKeys); err != nil {

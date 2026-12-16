@@ -4,11 +4,15 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"math"
+	"net"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Karnchoudhary-99/p2p-share/internal/swarm"
+	"github.com/Karnchoudhary-99/p2p-share/internal/tracker"
 )
 
 // seedGoalFlags are the -until-ratio / -seed-time pair shared by
@@ -131,4 +135,76 @@ func ratioSuffix(goal swarm.SeedGoal, uploaded int64) string {
 		return fmt.Sprintf(" (ratio %.2f of %.2f)", goal.RatioFor(uploaded), goal.Ratio)
 	}
 	return fmt.Sprintf(" (ratio %.2f)", goal.RatioFor(uploaded))
+}
+
+// seedAfterDownload is the seeding phase of `get -seed-after`: the
+// download is assembled, and instead of exiting — taking every
+// piece it just fetched out of the swarm — the node keeps serving
+// them until the seed goal is met or Ctrl-C. It announces to the
+// same trackers and DHT the download discovered through, and
+// reconnects to the peers it downloaded from (plus any peer
+// exchange taught it), so the swarm can find it and it can
+// introduce new leechers to the rest. The listener itself is
+// already serving (it ran during the download); this phase only
+// adds discovery, outbound connections and the stopping rule.
+//
+// Uploads from the download phase count toward the ratio: they
+// served the swarm exactly as seeding-phase uploads do, so a
+// leecher that already uploaded its goal stops at once.
+func seedAfterDownload(ctx context.Context, out io.Writer, node *swarm.Node, ln net.Listener, announceAddr string, peers, trackers, dhtBoot []string, dhtKnown string, goal swarm.SeedGoal) error {
+	m := node.Manifest()
+	goalCtx, goalReason, cancelGoal := startSeedGoal(ctx, node, goal)
+	defer cancelGoal()
+	s := node.Stats()
+	fmt.Fprintf(out, "seeding %s on %s — %s (uploaded %s%s so far)\n",
+		m.Name, ln.Addr(), describeSeedGoal(goal), humanBytes(s.Uploaded), ratioSuffix(goal, s.Uploaded))
+	var finishes []func()
+	for _, trackerURL := range trackers {
+		client, err := tracker.NewClient(trackerURL)
+		if err != nil {
+			fmt.Fprintf(out, "tracker announce skipped for %s: %v (seeding continues)\n", trackerURL, err)
+			continue
+		}
+		finishes = append(finishes, startAnnouncing(goalCtx, out, client, m.RootHash, announceAddr))
+	}
+	if len(dhtBoot) > 0 || dhtKnown != "" {
+		if _, portStr, err := net.SplitHostPort(announceAddr); err == nil {
+			if tcpPort, err := strconv.Atoi(portStr); err == nil {
+				finishes = append(finishes, startDHTAnnouncing(goalCtx, out, ":0", dhtBoot, dhtKnown, m.RootHash, tcpPort))
+			}
+		}
+	}
+	for _, peerAddr := range peers {
+		if peerAddr == announceAddr {
+			continue
+		}
+		go connectSeedPeer(goalCtx, out, node, peerAddr)
+	}
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-goalCtx.Done():
+				return
+			case <-ticker.C:
+				st := node.Stats()
+				fmt.Fprintf(out, "peers %d, uploaded %s%s, downloaded %s\n",
+					len(st.Peers), humanBytes(st.Uploaded), ratioSuffix(goal, st.Uploaded), humanBytes(st.Downloaded))
+			}
+		}
+	}()
+	<-goalCtx.Done()
+	for _, finish := range finishes {
+		finish()
+	}
+	s = node.Stats()
+	if reason, ok := seedGoalStopped(goalReason); ok {
+		fmt.Fprintf(out, "seed goal reached (%s): uploaded %s%s, downloaded %s\n",
+			reason, humanBytes(s.Uploaded), ratioSuffix(goal, s.Uploaded), humanBytes(s.Downloaded))
+	} else {
+		fmt.Fprintf(out, "stopped seeding: uploaded %s%s, downloaded %s\n",
+			humanBytes(s.Uploaded), ratioSuffix(goal, s.Uploaded), humanBytes(s.Downloaded))
+	}
+	return nil
 }

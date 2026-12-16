@@ -35,7 +35,7 @@ func main() {
 
 func run(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: p2p-share <manifest|show|verify|check|seed|get|tracker|magnet|dht> ...")
+		return fmt.Errorf("usage: p2p-share <manifest|show|verify|check|seed|get|tracker|magnet|dht|keygen|sign> ...")
 	}
 	switch args[0] {
 	case "manifest":
@@ -56,6 +56,10 @@ func run(args []string, out io.Writer) error {
 		return cmdMagnet(args[1:], out)
 	case "dht":
 		return cmdDHT(args[1:], out)
+	case "keygen":
+		return cmdKeygen(args[1:], out)
+	case "sign":
+		return cmdSign(args[1:], out)
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}

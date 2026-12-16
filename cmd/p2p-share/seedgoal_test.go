@@ -152,8 +152,12 @@ func TestGetSeedAfterServesNextLeecherUntilRatio(t *testing.T) {
 
 	out := &syncBuffer{}
 	dest := filepath.Join(dir, "got.txt")
+	// The upload cap paces the second download over ~2s, so the
+	// ratio goal deterministically fires mid-download and the
+	// drain below is exercised, not raced past.
 	done := runAsync([]string{"get", "-peer", seedAddr, "-no-pex",
 		"-seed-after", "-until-ratio", "0.5", "-listen", "127.0.0.1:0",
+		"-max-upload", "4KiB",
 		"-dir", filepath.Join(dir, "pieces"), "-o", dest, man}, out)
 	addr := outputAddr(t, waitForOutput(t, out, "listening on"))
 	waitForOutput(t, out, "seeding hello.txt")

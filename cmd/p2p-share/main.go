@@ -1102,11 +1102,11 @@ func startAnnouncing(ctx context.Context, out io.Writer, client *tracker.Client,
 		RootHash: rootHash, Addr: addr, Event: tracker.EventStarted, Complete: true,
 	})
 	if err != nil {
-		fmt.Fprintf(out, "tracker announce failed (seeding continues, will retry): %v\n", err)
+		fmt.Fprintf(out, "tracker %s announce failed (seeding continues, will retry): %v\n", client.BaseURL, err)
 	} else {
 		interval = clampInterval(resp.IntervalSeconds)
-		fmt.Fprintf(out, "announced to tracker as %s (%d complete, %d incomplete in swarm)\n",
-			addr, resp.Complete, resp.Incomplete)
+		fmt.Fprintf(out, "announced to tracker %s as %s (%d complete, %d incomplete in swarm)\n",
+			client.BaseURL, addr, resp.Complete, resp.Incomplete)
 	}
 	go func() {
 		defer close(done)
@@ -1125,7 +1125,7 @@ func startAnnouncing(ctx context.Context, out io.Writer, client *tracker.Client,
 				if _, err := client.Announce(ctx, tracker.Announce{
 					RootHash: rootHash, Addr: addr, Complete: true,
 				}); err != nil && ctx.Err() == nil {
-					fmt.Fprintf(out, "tracker re-announce failed (will retry): %v\n", err)
+					fmt.Fprintf(out, "tracker %s re-announce failed (will retry): %v\n", client.BaseURL, err)
 				}
 			}
 		}

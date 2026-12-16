@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -99,4 +100,28 @@ func discoverFromTrackers(out io.Writer, trackers []string, rootHash string) ([]
 		fmt.Fprintf(out, "tracker %v (continuing with the others)\n", err)
 	}
 	return peers, nil
+}
+
+// startAnnouncingAll announces addr to every tracker in the list
+// and returns one finish function that withdraws from all of
+// them. Each tracker refreshes on its own interval and fails on
+// its own: one tracker being down never stops the announce to
+// the others, let alone the seeding. An unparseable URL (only
+// possible from a magnet hint — command-line trackers are
+// validated by normalizeTrackers) is reported and skipped.
+func startAnnouncingAll(ctx context.Context, out io.Writer, trackers []string, rootHash, addr string) func() {
+	var finishes []func()
+	for _, trackerURL := range dedupeTrackers(trackers) {
+		client, err := tracker.NewClient(trackerURL)
+		if err != nil {
+			fmt.Fprintf(out, "tracker announce skipped for %s: %v (seeding continues)\n", trackerURL, err)
+			continue
+		}
+		finishes = append(finishes, startAnnouncing(ctx, out, client, rootHash, addr))
+	}
+	return func() {
+		for _, finish := range finishes {
+			finish()
+		}
+	}
 }

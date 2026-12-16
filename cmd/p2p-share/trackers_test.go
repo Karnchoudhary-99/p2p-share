@@ -142,3 +142,46 @@ func TestDiscoverFromTrackersAllFail(t *testing.T) {
 		}
 	}
 }
+
+func TestStartAnnouncingAllAnnouncesAndWithdrawsEverywhere(t *testing.T) {
+	root := strings.Repeat("12", 32)
+	var urls []string
+	for i := 0; i < 2; i++ {
+		srv := httptest.NewServer(tracker.Handler(tracker.NewRegistry(0, 0)))
+		t.Cleanup(srv.Close)
+		urls = append(urls, srv.URL)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var out bytes.Buffer
+	// A dead tracker and a duplicate spelling ride along: neither
+	// may stop the two live announces.
+	finish := startAnnouncingAll(ctx, &out,
+		[]string{urls[0], "http://127.0.0.1:1", urls[1], urls[0] + "/"},
+		root, "127.0.0.1:7001")
+	for _, u := range urls {
+		peers, err := discoverPeers(u, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(peers, []string{"127.0.0.1:7001"}) {
+			t.Fatalf("tracker %s peers = %v", u, peers)
+		}
+		if !strings.Contains(out.String(), "announced to tracker "+u) {
+			t.Fatalf("announce to %s not reported: %q", u, out.String())
+		}
+	}
+	if !strings.Contains(out.String(), "127.0.0.1:1") {
+		t.Fatalf("dead tracker not named: %q", out.String())
+	}
+	cancel()
+	finish()
+	for _, u := range urls {
+		peers, err := discoverPeers(u, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(peers) != 0 {
+			t.Fatalf("tracker %s still lists %v after withdraw", u, peers)
+		}
+	}
+}

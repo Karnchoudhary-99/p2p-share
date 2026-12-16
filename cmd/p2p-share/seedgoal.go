@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/Karnchoudhary-99/p2p-share/internal/swarm"
-	"github.com/Karnchoudhary-99/p2p-share/internal/tracker"
 )
 
 // seedGoalFlags are the -until-ratio / -seed-time pair shared by
@@ -188,13 +187,9 @@ func seedAfterDownload(ctx, serveCtx context.Context, out io.Writer, node *swarm
 	fmt.Fprintf(out, "seeding %s on %s — %s (uploaded %s%s so far)\n",
 		m.Name, ln.Addr(), describeSeedGoal(goal), humanBytes(s.Uploaded), ratioSuffix(goal, s.Uploaded))
 	var finishes []func()
-	for _, trackerURL := range trackers {
-		client, err := tracker.NewClient(trackerURL)
-		if err != nil {
-			fmt.Fprintf(out, "tracker announce skipped for %s: %v (seeding continues)\n", trackerURL, err)
-			continue
-		}
-		finishes = append(finishes, startAnnouncing(goalCtx, out, client, m.RootHash, announceAddr))
+	if len(trackers) > 0 {
+		finishes = append(finishes,
+			startAnnouncingAll(goalCtx, out, trackers, m.RootHash, announceAddr))
 	}
 	if len(dhtBoot) > 0 || dhtKnown != "" {
 		if _, portStr, err := net.SplitHostPort(announceAddr); err == nil {

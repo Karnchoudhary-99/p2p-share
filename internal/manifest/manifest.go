@@ -50,6 +50,11 @@ type Manifest struct {
 	// RootHash is SHA-256 over the concatenated binary piece hashes;
 	// two manifests with the same root describe identical content.
 	RootHash string `json:"root_hash"`
+	// Signature is an optional publisher signature (see sign.go).
+	// It does not change the root hash or the swarm identity: a
+	// signed and an unsigned copy of the same manifest describe
+	// the same swarm, one just also proves who released it.
+	Signature *Signature `json:"signature,omitempty"`
 }
 
 // Build reads path and returns its manifest. pieceSize <= 0 means default.
@@ -155,6 +160,15 @@ func (m *Manifest) Validate() error {
 	}
 	if m.computeRoot() != m.RootHash {
 		return errors.New("root hash mismatch")
+	}
+	// A signature, when present, must verify: a signed manifest
+	// altered after signing is rejected everywhere a manifest is
+	// loaded or received, not just where a caller remembers to
+	// check. Unsigned manifests remain valid (signing is opt-in).
+	if m.Signature != nil {
+		if err := m.VerifySignature(); err != nil {
+			return err
+		}
 	}
 	return nil
 }

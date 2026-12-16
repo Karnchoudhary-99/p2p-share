@@ -137,3 +137,61 @@ func TestWebSeedHintsRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+// A signed manifest's magnet link pins its signer (x.pk); an
+// unsigned manifest's link carries no pin, and a malformed or
+// duplicated pin is rejected rather than silently dropped into an
+// unpinned download.
+func TestTrustedKeyPin(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "hello.txt")
+	if err := os.WriteFile(path, []byte("signed hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m, err := manifest.Build(path, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, err := FromManifest(m, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if link.TrustedKey != "" || strings.Contains(link.String(), "x.pk") {
+		t.Fatalf("unsigned manifest link carries a pin: %s", link)
+	}
+	_, priv, err := manifest.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Sign(priv); err != nil {
+		t.Fatal(err)
+	}
+	link, err = FromManifest(m, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if link.TrustedKey != m.SignerPublicKey() {
+		t.Fatalf("TrustedKey = %s, want signer %s", link.TrustedKey, m.SignerPublicKey())
+	}
+	back, err := Parse(link.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if back.TrustedKey != link.TrustedKey || back.String() != link.String() {
+		t.Fatalf("pin round trip: %+v vs %s", back, link)
+	}
+	// Uppercase pin parses to lowercase, like the root hash.
+	upper, err := Parse("magnet:?xt=urn:p2p-share:" + testRoot + "&x.pk=" + strings.ToUpper(testRoot))
+	if err != nil || upper.TrustedKey != testRoot {
+		t.Fatalf("uppercase pin: %+v, %v", upper, err)
+	}
+	for _, bad := range []string{
+		"magnet:?xt=urn:p2p-share:" + testRoot + "&x.pk=xyz",
+		"magnet:?xt=urn:p2p-share:" + testRoot + "&x.pk=" + testRoot[:32],
+		"magnet:?xt=urn:p2p-share:" + testRoot + "&x.pk=" + testRoot + "&x.pk=" + testRoot,
+	} {
+		if _, err := Parse(bad); err == nil {
+			t.Fatalf("bad pin accepted: %s", bad)
+		}
+	}
+}

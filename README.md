@@ -60,6 +60,10 @@ missing until each peer can reassemble and verify the whole file.
 - [x] Sequential download: `get -sequential` fetches pieces in
       order so the start of the file lands first, for previewing
       or streaming (spec: [docs/sequential.md](docs/sequential.md))
+- [x] Signed manifests: Ed25519 publisher signatures, `keygen`/`sign`,
+      `-trusted-key` enforcement in `get`/`seed`, and magnet links
+      pin their signer as `x.pk`
+      (spec: [docs/signed-manifests.md](docs/signed-manifests.md))
 - [ ] Self-review checklist + public flip
 
 ## Design notes
@@ -177,6 +181,16 @@ missing until each peer can reassemble and verify the whole file.
   order, gaps in what peers claim do not stall it, and the
   trade-off is stated plainly: sequential leechers all ask for the
   same pieces, so it is never the default.
+- A manifest can prove who released it
+  ([docs/signed-manifests.md](docs/signed-manifests.md)): an
+  optional Ed25519 publisher signature (root hash and swarm
+  identity unchanged) that validation checks everywhere a manifest
+  is loaded or received, so a signed manifest altered after
+  signing is rejected outright. `get`/`seed -trusted-key <hex>`
+  require a named publisher, and a magnet link built from a signed
+  manifest pins its signer as `x.pk` — the link then pins both the
+  content and who released it, and a fetched manifest that fails
+  the pin is refused and never cached.
 - The wire protocol ([docs/protocol.md](docs/protocol.md)) pins each
   connection to one manifest root hash in the handshake, frames every
   message with a length prefix (zero length = keep-alive), caps
@@ -246,9 +260,15 @@ bash examples/demo-blocks.sh
 bash examples/demo-partial-resume.sh
 bash examples/demo-check.sh
 bash examples/demo-sequential.sh
+bash examples/demo-signed.sh
 
 # Or fetch in order, start of the file first (preview/streaming):
 go run ./cmd/p2p-share get -peer 127.0.0.1:6881 -sequential -o hello-copy.txt examples/hello.manifest.json
+
+# Or publish signed, so leechers can pin your key:
+go run ./cmd/p2p-share keygen -o publisher.key
+go run ./cmd/p2p-share manifest -sign-key publisher.key -o hello.manifest.json examples/hello.txt
+go run ./cmd/p2p-share get -trusted-key <publisher-public-key-hex> -peer 127.0.0.1:6881 -o hello-copy.txt hello.manifest.json
 
 # Deep-check the local piece store; -repair removes proven-bad files:
 go run ./cmd/p2p-share check examples/hello.manifest.json

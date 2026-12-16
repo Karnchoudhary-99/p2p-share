@@ -289,7 +289,16 @@ type Stats struct {
 	PeerExchangeLearned  int64
 	PeerExchangeDialed   int64
 	KnownPeers           int
-	Peers                []PeerStats
+	// InboundConnections is how many inbound slots are occupied
+	// right now (handshaking connections included);
+	// MaxInbound/MaxInboundPerIP are the effective caps (0 = no
+	// cap); InboundRefused counts connections turned away by the
+	// caps over the node's lifetime.
+	InboundConnections int
+	MaxInbound         int
+	MaxInboundPerIP    int
+	InboundRefused     int64
+	Peers              []PeerStats
 }
 
 // Stats snapshots transfer totals and per-peer state.
@@ -299,6 +308,7 @@ func (n *Node) Stats() Stats {
 	defer n.mu.Unlock()
 	upRate, upWaits, upWait := n.upLimit.snapshot()
 	downRate, downWaits, downWait := n.downLimit.snapshot()
+	inboundLive, inboundLimits, inboundRefused := n.inbound.snapshot()
 	s := Stats{Uploaded: n.totalUp, Downloaded: n.totalDown,
 		UploadLimit: upRate, DownloadLimit: downRate,
 		ThrottleWaits:        upWaits + downWaits,
@@ -317,7 +327,11 @@ func (n *Node) Stats() Stats {
 		PeerExchangeReceived: n.pexReceived,
 		PeerExchangeLearned:  n.pexLearned,
 		PeerExchangeDialed:   n.pexDialed,
-		KnownPeers:           len(n.knownPeers)}
+		KnownPeers:           len(n.knownPeers),
+		InboundConnections:   inboundLive,
+		MaxInbound:           inboundLimits.MaxInbound,
+		MaxInboundPerIP:      inboundLimits.MaxInboundPerIP,
+		InboundRefused:       inboundRefused}
 	for c, st := range n.peers {
 		s.Peers = append(s.Peers, PeerStats{
 			Addr:       c.RemoteAddr().String(),

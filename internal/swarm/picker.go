@@ -15,10 +15,35 @@ import "math/rand/v2"
 // Ties are broken at random so every leecher in the swarm does not
 // pile onto the same piece at the same time.
 //
+// Sequential is the opt-in alternative: always fetch the lowest-index
+// missing piece, so the start of the file lands first and a download
+// can be previewed or streamed while the tail is still arriving. It
+// is worse for swarm health — every sequential leecher asks for the
+// same pieces in the same order — so it is never the default.
+//
 // A Picker is not safe for concurrent use; the download loop guards it
 // with its own mutex.
+// Strategy is the piece-selection policy a Picker applies.
+type Strategy int
+
+const (
+	// RarestFirst fetches the piece fewest peers hold (the default).
+	RarestFirst Strategy = iota
+	// Sequential fetches pieces in index order, lowest first.
+	Sequential
+)
+
+// String names the strategy for logs and CLI output.
+func (s Strategy) String() string {
+	if s == Sequential {
+		return "sequential"
+	}
+	return "rarest-first"
+}
+
 type Picker struct {
-	avail []int
+	avail    []int
+	strategy Strategy
 	// intn returns a value in [0, n); injectable so tests can make
 	// tie-breaking deterministic.
 	intn func(n int) int
@@ -29,6 +54,21 @@ type Picker struct {
 func NewPicker(numPieces int) *Picker {
 	return &Picker{avail: make([]int, numPieces), intn: rand.IntN}
 }
+
+// NewPickerWithStrategy is NewPicker with an explicit piece-selection
+// strategy. Any value other than Sequential means RarestFirst, so a
+// zero-value or unrecognised strategy can never silently change the
+// swarm-friendly default.
+func NewPickerWithStrategy(numPieces int, strategy Strategy) *Picker {
+	p := NewPicker(numPieces)
+	if strategy == Sequential {
+		p.strategy = Sequential
+	}
+	return p
+}
+
+// Strategy is the piece-selection policy this picker applies.
+func (p *Picker) Strategy() Strategy { return p.strategy }
 
 // NewPickerWithRand is NewPicker with a caller-supplied tie-breaker,
 // for deterministic tests. A nil intn means random, as in NewPicker.
@@ -73,10 +113,28 @@ func (p *Picker) Availability(index int) int {
 // Pick chooses the next piece to request from candidates — typically
 // the pieces we miss that one peer claims — skipping any index in
 // exclude (pieces already in flight from another peer, so the same
-// piece is never requested twice at once). The rarest candidate wins;
-// ties are broken at random. ok is false when every candidate is
-// excluded or out of range.
+// piece is never requested twice at once). Under RarestFirst the
+// rarest candidate wins and ties are broken at random; under
+// Sequential the lowest candidate index wins and availability is
+// ignored (candidates are already only pieces some source claims, so
+// an unheld low piece simply is not offered). ok is false when every
+// candidate is excluded or out of range.
 func (p *Picker) Pick(candidates []int, exclude map[int]bool) (index int, ok bool) {
+	if p.strategy == Sequential {
+		best := -1
+		for _, c := range candidates {
+			if c < 0 || c >= len(p.avail) || exclude[c] {
+				continue
+			}
+			if best < 0 || c < best {
+				best = c
+			}
+		}
+		if best < 0 {
+			return 0, false
+		}
+		return best, true
+	}
 	rarest := -1
 	var ties []int
 	for _, c := range candidates {

@@ -238,11 +238,15 @@ func cmdSeed(args []string, out io.Writer) error {
 	noPEX := fs.Bool("no-pex", false, "disable peer exchange: do not gossip or learn peer addresses")
 	var trustedKeys repeatFlag
 	fs.Var(&trustedKeys, "trusted-key", "publisher public key (hex) the manifest must be signed by (repeatable)")
+	goalFlags := registerSeedGoalFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 2 {
-		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-peer host:port ...] [-tracker url] [-dht host:port ...] [-dht-known file] [-announce host:port] [-no-pex] [-trusted-key hex ...] [-dir pieces] <manifest.json> <file|dir>")
+		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-peer host:port ...] [-tracker url] [-dht host:port ...] [-dht-known file] [-announce host:port] [-no-pex] [-trusted-key hex ...] [-until-ratio n] [-seed-time d] [-dir pieces] <manifest.json> <file|dir>")
+	}
+	if err := goalFlags.check(); err != nil {
+		return err
 	}
 	node, err := openNode(fs.Arg(0), *dir)
 	if err != nil {
@@ -262,10 +266,16 @@ func cmdSeed(args []string, out io.Writer) error {
 		return err
 	}
 	m := node.Manifest()
-	fmt.Fprintf(out, "seeding %s (%d pieces, root %s) on %s — Ctrl-C to stop\n",
-		m.Name, len(m.Pieces), m.RootHash, ln.Addr())
+	goal := goalFlags.goal(m.Size)
+	fmt.Fprintf(out, "seeding %s (%d pieces, root %s) on %s — %s\n",
+		m.Name, len(m.Pieces), m.RootHash, ln.Addr(), describeSeedGoal(goal))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	// A seed goal ends serving exactly as Ctrl-C does — tracker
+	// stopped event, DHT save, final totals — only the reason
+	// printed at the end differs.
+	ctx, goalReason, cancelGoal := startSeedGoal(ctx, node, goal)
+	defer cancelGoal()
 	// Peer exchange gossips the address peers should dial, so it
 	// needs the announce address even without a tracker or DHT.
 	announceAddr, err := resolveAnnounceAddr(ln.Addr(), *announce)
@@ -279,8 +289,10 @@ func cmdSeed(args []string, out io.Writer) error {
 	// Join an existing swarm outbound if asked. A peer being down
 	// never stops seeding: the connection retries in the
 	// background, and inbound peers are served regardless.
+	serveCtx, cancelServe := context.WithCancel(context.Background())
+	defer cancelServe()
 	for _, peerAddr := range seedPeers {
-		go connectSeedPeer(ctx, out, node, peerAddr)
+		go connectSeedPeer(ctx, serveCtx, out, node, peerAddr)
 	}
 	finishAnnounce := func() {}
 	if *trackerURL != "" || len(dhtBoot) > 0 || *dhtKnown != "" {
@@ -316,19 +328,45 @@ func cmdSeed(args []string, out io.Writer) error {
 				return
 			case <-ticker.C:
 				s := node.Stats()
-				fmt.Fprintf(out, "peers %d, uploaded %s, downloaded %s\n",
-					len(s.Peers), humanBytes(s.Uploaded), humanBytes(s.Downloaded))
+				fmt.Fprintf(out, "peers %d, uploaded %s%s, downloaded %s\n",
+					len(s.Peers), humanBytes(s.Uploaded), ratioSuffix(goal, s.Uploaded), humanBytes(s.Downloaded))
 			}
 		}
 	}()
-	if err := node.Serve(ctx, ln); err != nil && !errors.Is(err, context.Canceled) {
-		finishAnnounce()
-		return err
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- node.Serve(serveCtx, ln) }()
+	var reason swarm.SeedGoalReason
+	goalMet := false
+	select {
+	case err := <-serveErr:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			finishAnnounce()
+			return err
+		}
+	case <-ctx.Done():
+		// Ctrl-C or seed goal. Only a goal drains: an interrupt
+		// means stop now. On a goal the listener closes and
+		// announces withdraw first, then interested peers are
+		// let finish before connections are cut.
+		reason, goalMet = seedGoalStopped(goalReason)
+		if goalMet {
+			ln.Close()
+			finishAnnounce()
+			drainInterestedPeers(out, node, seedDrainTimeout)
+		} else {
+			finishAnnounce()
+		}
+		cancelServe()
+		<-serveErr
 	}
-	finishAnnounce()
 	s := node.Stats()
-	fmt.Fprintf(out, "stopped: uploaded %s, downloaded %s\n",
-		humanBytes(s.Uploaded), humanBytes(s.Downloaded))
+	if goalMet {
+		fmt.Fprintf(out, "seed goal reached (%s): uploaded %s%s, downloaded %s\n",
+			reason, humanBytes(s.Uploaded), ratioSuffix(goal, s.Uploaded), humanBytes(s.Downloaded))
+	} else {
+		fmt.Fprintf(out, "stopped: uploaded %s%s, downloaded %s\n",
+			humanBytes(s.Uploaded), ratioSuffix(goal, s.Uploaded), humanBytes(s.Downloaded))
+	}
 	if s.PeerExchangeLearned > 0 || s.KnownPeers > 0 {
 		fmt.Fprintf(out, "peer exchange: learned %d peer(s), %d known\n",
 			s.PeerExchangeLearned, s.KnownPeers)
@@ -342,15 +380,19 @@ func cmdSeed(args []string, out io.Writer) error {
 // known peers, so two seeders that connect once can introduce
 // every future leecher to both. Failures are reported, never
 // fatal — seeding inbound peers continues either way.
-func connectSeedPeer(ctx context.Context, out io.Writer, node *swarm.Node, addr string) {
+// retryCtx bounds reconnecting (it ends at Ctrl-C or when a seed
+// goal fires); connCtx bounds each connection itself and outlives
+// retryCtx by the seed-goal drain, so an interested peer on an
+// outbound connection is let finish like an inbound one.
+func connectSeedPeer(retryCtx, connCtx context.Context, out io.Writer, node *swarm.Node, addr string) {
 	for {
-		err := node.Connect(ctx, addr)
-		if ctx.Err() != nil {
+		err := node.Connect(connCtx, addr)
+		if retryCtx.Err() != nil {
 			return
 		}
 		fmt.Fprintf(out, "peer %s connection ended: %v (retrying in 5s)\n", addr, err)
 		select {
-		case <-ctx.Done():
+		case <-retryCtx.Done():
 			return
 		case <-time.After(5 * time.Second):
 		}
@@ -711,14 +753,22 @@ func cmdGet(args []string, out io.Writer) error {
 	maxPeers := fs.Int("max-peers", 0, "cap on peers dialled in total, including peer-exchange discoveries (default 50)")
 	var trustedKeys repeatFlag
 	fs.Var(&trustedKeys, "trusted-key", "publisher public key (hex) the manifest must be signed by (repeatable); a magnet link's x.pk pin is always enforced")
+	seedAfter := fs.Bool("seed-after", false, "keep seeding after the download completes, until -until-ratio/-seed-time or Ctrl-C (listens on -listen, default :6881)")
+	goalFlags := registerSeedGoalFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url] [-dht host:port ...] [-dht-known file] [-webseed url ...] [-only path ...] [-sequential] [-listen host:port] [-no-pex] [-max-peers n] [-trusted-key hex ...] [-o out] [-dir pieces] <manifest.json|magnet-link>")
+		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url] [-dht host:port ...] [-dht-known file] [-webseed url ...] [-only path ...] [-sequential] [-listen host:port] [-no-pex] [-max-peers n] [-trusted-key hex ...] [-seed-after [-until-ratio n] [-seed-time d]] [-o out] [-dir pieces] <manifest.json|magnet-link>")
 	}
 	if *maxPeers < 0 {
 		return fmt.Errorf("-max-peers must not be negative")
+	}
+	if err := goalFlags.check(); err != nil {
+		return err
+	}
+	if goalFlags.set() && !*seedAfter {
+		return fmt.Errorf("-until-ratio/-seed-time stop a seeding phase: pass -seed-after to keep seeding after the download")
 	}
 	blockBytes, err := parseBlockSize(*blockSize)
 	if err != nil {
@@ -824,6 +874,45 @@ func cmdGet(args []string, out io.Writer) error {
 			peers = mergePeers(peers, discovered)
 		}
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	// The listener serves both phases: while downloading it makes
+	// this leecher a full swarm member others can dial and learn
+	// the swarm from; with -seed-after it keeps serving the
+	// finished download. -seed-after without -listen uses the
+	// seed command's default port.
+	listenAddr := *listen
+	if *seedAfter && listenAddr == "" {
+		listenAddr = ":6881"
+	}
+	var ln net.Listener
+	var announceAddr string
+	var serveCtx context.Context
+	if listenAddr != "" && (!held || *seedAfter) {
+		var err error
+		ln, err = net.Listen("tcp", listenAddr)
+		if err != nil {
+			return err
+		}
+		announceAddr, err = resolveAnnounceAddr(ln.Addr(), *announce)
+		if err != nil {
+			ln.Close()
+			return err
+		}
+		if err := node.ConfigureAdvertiseAddr(announceAddr); err != nil {
+			ln.Close()
+			return err
+		}
+		var cancelServe context.CancelFunc
+		serveCtx, cancelServe = context.WithCancel(ctx)
+		defer cancelServe()
+		go func() { _ = node.Serve(serveCtx, ln) }()
+		if held {
+			fmt.Fprintf(out, "listening on %s for seeding\n", ln.Addr())
+		} else {
+			fmt.Fprintf(out, "listening on %s while downloading\n", ln.Addr())
+		}
+	}
 	if !held {
 		if len(peers) == 0 && len(webSeeds) == 0 {
 			return fmt.Errorf("no peers or web seeds: pass -peer, -tracker, -dht, -dht-known or -webseed (%d pieces are missing)",
@@ -835,27 +924,6 @@ func cmdGet(args []string, out io.Writer) error {
 		}
 		fmt.Fprintf(out, "downloading %s: %d pieces missing, %d peer(s), %d web seed(s), %s order\n",
 			m.Name, len(node.Store().MissingPieces(wantedOrAll(wanted, len(m.Pieces)))), len(peers), len(webSeeds), order)
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-		defer stop()
-		if *listen != "" {
-			// Listening while downloading makes this leecher a
-			// full swarm member: others can dial it, request the
-			// pieces it already holds, and learn the rest of the
-			// swarm from its peer-exchange gossip.
-			ln, err := net.Listen("tcp", *listen)
-			if err != nil {
-				return err
-			}
-			announceAddr, err := resolveAnnounceAddr(ln.Addr(), *announce)
-			if err != nil {
-				return err
-			}
-			if err := node.ConfigureAdvertiseAddr(announceAddr); err != nil {
-				return err
-			}
-			fmt.Fprintf(out, "listening on %s while downloading\n", ln.Addr())
-			go func() { _ = node.Serve(ctx, ln) }()
-		}
 		start := time.Now()
 		// OnProgress is called from peer and web-seed goroutines
 		// concurrently; serialise the writes so progress lines
@@ -919,23 +987,33 @@ func cmdGet(args []string, out io.Writer) error {
 				s.PartialSaveFailures)
 		}
 	}
+	contentBytes := m.Size
 	if sel != nil {
 		if err := node.Store().AssembleSelection(dest, sel); err != nil {
 			return assembleHint(err)
 		}
 		fmt.Fprintf(out, "done: %s (%d of %d files, %d bytes, root %s)\n",
 			dest, len(sel.Files), len(m.Files), sel.Bytes, m.RootHash)
+		contentBytes = sel.Bytes
+	} else {
+		if err := node.Store().Assemble(dest); err != nil {
+			return assembleHint(err)
+		}
+		if m.IsMultiFile() {
+			fmt.Fprintf(out, "done: %s (%d files, %d bytes, root %s)\n", dest, len(m.Files), m.Size, m.RootHash)
+		} else {
+			fmt.Fprintf(out, "done: %s (%d bytes, root %s)\n", dest, m.Size, m.RootHash)
+		}
+	}
+	if !*seedAfter {
 		return nil
 	}
-	if err := node.Store().Assemble(dest); err != nil {
-		return assembleHint(err)
-	}
-	if m.IsMultiFile() {
-		fmt.Fprintf(out, "done: %s (%d files, %d bytes, root %s)\n", dest, len(m.Files), m.Size, m.RootHash)
-	} else {
-		fmt.Fprintf(out, "done: %s (%d bytes, root %s)\n", dest, m.Size, m.RootHash)
-	}
-	return nil
+	// Reconnect to everyone this download learned about, not just
+	// the peers it started with: peer exchange may have taught it
+	// the rest of the swarm, and a seeder that rejoins them can
+	// introduce the next leecher to all of it.
+	seedPeers := mergePeers(peers, node.KnownPeers())
+	return seedAfterDownload(ctx, serveCtx, out, node, ln, announceAddr, seedPeers, trackers, dhtBoot, *dhtKnown, goalFlags.goal(contentBytes))
 }
 
 // assembleHint points at the recovery path when assembly fails:

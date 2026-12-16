@@ -64,6 +64,10 @@ missing until each peer can reassemble and verify the whole file.
       `-trusted-key` enforcement in `get`/`seed`, and magnet links
       pin their signer as `x.pk`
       (spec: [docs/signed-manifests.md](docs/signed-manifests.md))
+- [x] Seed goals: `seed -until-ratio`/`-seed-time` stop seeding
+      gracefully on their own, and `get -seed-after` keeps serving
+      after the download until its goal
+      (spec: [docs/seed-goals.md](docs/seed-goals.md))
 - [ ] Self-review checklist + public flip
 
 ## Design notes
@@ -191,6 +195,15 @@ missing until each peer can reassemble and verify the whole file.
   manifest pins its signer as `x.pk` — the link then pins both the
   content and who released it, and a fetched manifest that fails
   the pin is refused and never cached.
+- Seeding has an honourable stopping rule
+  ([docs/seed-goals.md](docs/seed-goals.md)): `seed -until-ratio 2`
+  serves until the content has been uploaded twice over (ratio is
+  against content size, since a pure seeder downloads nothing),
+  `-seed-time` caps the duration, and `get -seed-after` keeps a
+  finished leecher in the swarm under the same goals instead of
+  exiting with every piece it fetched. When a goal fires the
+  listener closes, announces withdraw, and peers still downloading
+  are let finish (30 s drain cap) rather than cut mid-transfer.
 - The wire protocol ([docs/protocol.md](docs/protocol.md)) pins each
   connection to one manifest root hash in the handshake, frames every
   message with a length prefix (zero length = keep-alive), caps
@@ -261,6 +274,7 @@ bash examples/demo-partial-resume.sh
 bash examples/demo-check.sh
 bash examples/demo-sequential.sh
 bash examples/demo-signed.sh
+bash examples/demo-seed-goals.sh
 
 # Or fetch in order, start of the file first (preview/streaming):
 go run ./cmd/p2p-share get -peer 127.0.0.1:6881 -sequential -o hello-copy.txt examples/hello.manifest.json
@@ -269,6 +283,11 @@ go run ./cmd/p2p-share get -peer 127.0.0.1:6881 -sequential -o hello-copy.txt ex
 go run ./cmd/p2p-share keygen -o publisher.key
 go run ./cmd/p2p-share manifest -sign-key publisher.key -o hello.manifest.json examples/hello.txt
 go run ./cmd/p2p-share get -trusted-key <publisher-public-key-hex> -peer 127.0.0.1:6881 -o hello-copy.txt hello.manifest.json
+
+# Seed until you have given back twice the content, then stop
+# on your own — or keep seeding after a download until ratio 1:
+go run ./cmd/p2p-share seed -until-ratio 2 -seed-time 2h examples/hello.manifest.json examples/hello.txt
+go run ./cmd/p2p-share get -peer 127.0.0.1:6881 -seed-after -until-ratio 1 -o hello-copy.txt examples/hello.manifest.json
 
 # Deep-check the local piece store; -repair removes proven-bad files:
 go run ./cmd/p2p-share check examples/hello.manifest.json

@@ -125,3 +125,109 @@ func TestKeyParsing(t *testing.T) {
 		t.Fatal("Sign accepted a short private key")
 	}
 }
+
+// Every field the signature claims to bind must actually break
+// verification when altered — including the name, which the root
+// hash alone does not cover for a single-file manifest.
+func TestSignatureTamperingRejected(t *testing.T) {
+	cases := map[string]func(m *Manifest){
+		"renamed":       func(m *Manifest) { m.Name = "evil.txt" },
+		"resized":       func(m *Manifest) { m.Size++ },
+		"piece size":    func(m *Manifest) { m.PieceSize *= 2 },
+		"root swapped":  func(m *Manifest) { m.RootHash = strings.Repeat("0", 64) },
+		"piece dropped": func(m *Manifest) { m.Pieces = m.Pieces[:len(m.Pieces)-1] },
+		"sig flipped":   func(m *Manifest) { m.Signature.Signature = flipHex(m.Signature.Signature) },
+		"key swapped":   func(m *Manifest) { m.Signature.PublicKey = flipHex(m.Signature.PublicKey) },
+		"algorithm":     func(m *Manifest) { m.Signature.Algorithm = "rsa" },
+		"key truncated": func(m *Manifest) { m.Signature.PublicKey = m.Signature.PublicKey[:32] },
+		"sig truncated": func(m *Manifest) { m.Signature.Signature = m.Signature.Signature[:64] },
+		"sig not hex":   func(m *Manifest) { m.Signature.Signature = strings.Repeat("zz", 64) },
+	}
+	for name, tamper := range cases {
+		t.Run(name, func(t *testing.T) {
+			m, _, _ := signedFixture(t)
+			tamper(m)
+			if err := m.VerifySignature(); err == nil {
+				t.Fatalf("VerifySignature accepted tampered manifest (%s)", name)
+			}
+			if err := m.Validate(); err == nil {
+				t.Fatalf("Validate accepted tampered signed manifest (%s)", name)
+			}
+		})
+	}
+}
+
+// flipHex changes the first hex digit to a different one.
+func flipHex(s string) string {
+	if s[0] == '0' {
+		return "1" + s[1:]
+	}
+	return "0" + s[1:]
+}
+
+func TestRequireTrustedSigner(t *testing.T) {
+	m, pub, _ := signedFixture(t)
+	trusted := hex.EncodeToString(pub)
+	if err := m.RequireTrustedSigner([]string{trusted}); err != nil {
+		t.Fatalf("trusted signer rejected: %v", err)
+	}
+	// One trusted key among several still passes.
+	otherPub, _, err := GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RequireTrustedSigner([]string{hex.EncodeToString(otherPub), trusted}); err != nil {
+		t.Fatalf("signer second in list rejected: %v", err)
+	}
+	// A different signer is refused, and the error names the
+	// fingerprint so the user can see who actually signed.
+	err = m.RequireTrustedSigner([]string{hex.EncodeToString(otherPub)})
+	if err == nil || !strings.Contains(err.Error(), m.SignerFingerprint()) {
+		t.Fatalf("untrusted signer: err = %v, want fingerprint named", err)
+	}
+	// Unsigned fails a trust requirement outright.
+	unsigned := *m
+	unsigned.Signature = nil
+	if err := unsigned.RequireTrustedSigner([]string{trusted}); err == nil {
+		t.Fatal("unsigned manifest passed a trust requirement")
+	}
+	// A malformed trusted key is an error, never a silent pass.
+	if err := m.RequireTrustedSigner([]string{"xyz"}); err == nil {
+		t.Fatal("malformed trusted key accepted")
+	}
+}
+
+// Re-signing with a second key replaces the signature cleanly, and
+// signing an invalid manifest is refused without destroying the
+// signature it already carried.
+func TestResignAndInvalidSign(t *testing.T) {
+	m, _, _ := signedFixture(t)
+	pub2, priv2, err := GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Sign(priv2); err != nil {
+		t.Fatalf("re-sign: %v", err)
+	}
+	if m.SignerPublicKey() != hex.EncodeToString(pub2) {
+		t.Fatal("re-sign did not replace the signer")
+	}
+	if err := m.Validate(); err != nil {
+		t.Fatalf("Validate re-signed: %v", err)
+	}
+	m.Name = "tampered.txt"
+	if err := m.Sign(priv2); err == nil {
+		// Name alone is not invalid per Validate; signing the new
+		// name is the publisher's prerogative. Undo for the check
+		// below by restoring a genuinely invalid state instead.
+		m.Pieces = nil
+	}
+	m.Pieces = nil // pieces no longer sum to Size: invalid
+	before := *m.Signature
+	if err := m.Sign(priv2); err == nil {
+		t.Fatal("Sign accepted an invalid manifest")
+	}
+	if *m.Signature != before {
+		t.Fatal("failed Sign destroyed the existing signature")
+	}
+}

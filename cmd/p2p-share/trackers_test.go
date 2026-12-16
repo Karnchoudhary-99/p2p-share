@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"net"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -11,6 +13,8 @@ import (
 	"testing"
 
 	"github.com/Karnchoudhary-99/p2p-share/internal/manifest"
+	"github.com/Karnchoudhary-99/p2p-share/internal/store"
+	"github.com/Karnchoudhary-99/p2p-share/internal/swarm"
 	"github.com/Karnchoudhary-99/p2p-share/internal/tracker"
 )
 
@@ -241,5 +245,67 @@ func TestSeedRejectsBadTrackerFast(t *testing.T) {
 		"-dir", filepath.Join(dir, "pieces"), man, src}, &out)
 	if err == nil || !strings.Contains(err.Error(), "-tracker") {
 		t.Fatalf("seed with bad tracker: err = %v", err)
+	}
+}
+
+// get -tracker is repeatable and asks them all: the seeder is
+// only on the last tracker, the first is dead, the middle is
+// empty — the download still finds its peer.
+func TestGetAsksEveryTracker(t *testing.T) {
+	dir, _, man, data := seedGoalFixture(t)
+	m, err := manifest.Load(man)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedStore, err := store.Open(filepath.Join(dir, "seed-pieces"), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seedStore.ImportFile(filepath.Join(dir, "hello.txt")); err != nil {
+		t.Fatal(err)
+	}
+	seeder, err := swarm.New(m, seedStore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = seeder.Serve(ctx, ln) }()
+
+	empty := httptest.NewServer(tracker.Handler(tracker.NewRegistry(0, 0)))
+	defer empty.Close()
+	live := announceTo(t, m.RootHash, ln.Addr().String())
+
+	dest := filepath.Join(dir, "downloaded.txt")
+	var out bytes.Buffer
+	if err := run([]string{"get",
+		"-tracker", "http://127.0.0.1:1",
+		"-tracker", empty.URL,
+		"-tracker", live,
+		"-dir", filepath.Join(dir, "get-pieces"), "-o", dest, man}, &out); err != nil {
+		t.Fatalf("get via trackers: %v (output %q)", err, out.String())
+	}
+	got, err := os.ReadFile(dest)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("downloaded file differs: %v", err)
+	}
+	if !strings.Contains(out.String(), "tracker returned 1 peer(s)") {
+		t.Fatalf("get output %q", out.String())
+	}
+	if !strings.Contains(out.String(), "continuing with the others") {
+		t.Fatalf("dead tracker not reported: %q", out.String())
+	}
+}
+
+func TestGetRejectsBadTrackerFast(t *testing.T) {
+	_, _, man, _ := seedGoalFixture(t)
+	var out bytes.Buffer
+	err := run([]string{"get", "-tracker", "ftp://example.com", man}, &out)
+	if err == nil || !strings.Contains(err.Error(), "-tracker") {
+		t.Fatalf("get with bad tracker: err = %v", err)
 	}
 }

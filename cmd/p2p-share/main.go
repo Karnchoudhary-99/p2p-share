@@ -736,7 +736,8 @@ func cmdGet(args []string, out io.Writer) error {
 	fs.Var(&only, "only", "file or directory to download from a multi-file manifest (repeatable; default: everything)")
 	output := fs.String("o", "", "output path (default the manifest's file name)")
 	dir := fs.String("dir", "", "piece store directory (default .p2p-share/<root>)")
-	trackerURL := fs.String("tracker", "", "tracker base URL to discover peers from, e.g. http://127.0.0.1:6969")
+	var trackerURLs repeatFlag
+	fs.Var(&trackerURLs, "tracker", "tracker base URL to discover peers from, e.g. http://127.0.0.1:6969 (repeatable; all are asked and peers merged)")
 	var dhtBoot repeatFlag
 	fs.Var(&dhtBoot, "dht", "DHT bootstrap node host:port to discover peers through (repeatable)")
 	dhtKnown := fs.String("dht-known", "", "known-nodes file: discover through nodes saved by an earlier run, and save this run's nodes back")
@@ -762,7 +763,7 @@ func cmdGet(args []string, out io.Writer) error {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url] [-dht host:port ...] [-dht-known file] [-webseed url ...] [-only path ...] [-sequential] [-listen host:port] [-no-pex] [-max-peers n] [-trusted-key hex ...] [-seed-after [-until-ratio n] [-seed-time d]] [-o out] [-dir pieces] <manifest.json|magnet-link>")
+		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url ...] [-dht host:port ...] [-dht-known file] [-webseed url ...] [-only path ...] [-sequential] [-listen host:port] [-no-pex] [-max-peers n] [-trusted-key hex ...] [-seed-after [-until-ratio n] [-seed-time d]] [-o out] [-dir pieces] <manifest.json|magnet-link>")
 	}
 	if *maxPeers < 0 {
 		return fmt.Errorf("-max-peers must not be negative")
@@ -777,11 +778,13 @@ func cmdGet(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	// Trackers to try for discovery: the flag first, then any hints
-	// embedded in a magnet link.
-	var trackers []string
-	if *trackerURL != "" {
-		trackers = append(trackers, *trackerURL)
+	// Trackers to try for discovery: the flags first (validated
+	// now, so a typo fails before any network work), then any
+	// hints embedded in a magnet link. All of them are asked and
+	// their peer lists merged; see discoverFromTrackers.
+	trackers, err := normalizeTrackers(trackerURLs)
+	if err != nil {
+		return err
 	}
 	peersDiscovered := false
 	var node *swarm.Node
@@ -791,7 +794,7 @@ func cmdGet(args []string, out io.Writer) error {
 			return err
 		}
 		peers = mergePeers(peers, link.Peers)
-		trackers = mergePeers(trackers, link.Trackers)
+		trackers = dedupeTrackers(append(trackers, link.Trackers...))
 		webSeeds = mergePeers(webSeeds, link.WebSeeds)
 		if link.TrustedKey != "" {
 			// The link pins its publisher: enforce it alongside

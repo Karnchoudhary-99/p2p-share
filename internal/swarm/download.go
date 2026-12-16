@@ -97,6 +97,17 @@ type DownloadOptions struct {
 	// larger than the wire payload cap, so it is mainly a
 	// debugging / interop escape hatch.
 	NoBlocks bool
+	// Sequential fetches pieces in index order instead of
+	// rarest-first, so the start of the file lands first and a
+	// download can be previewed or streamed while the tail is
+	// still arriving. It applies to peer requests and web-seed
+	// claims alike (both go through the picker). The trade-off
+	// is swarm health: sequential leechers all ask for the same
+	// pieces in the same order and scarce tail pieces are copied
+	// last, so the default stays rarest-first. Endgame,
+	// timeouts and selective download are unaffected — wanted
+	// pieces are still the only ones requested, just in order.
+	Sequential bool
 	// NoPartialResume disables partial-piece persistence: blocks
 	// of a half-fetched piece are kept in memory only, so an
 	// interrupted download re-fetches them next run, and any
@@ -135,6 +146,14 @@ func (o DownloadOptions) withDefaults() DownloadOptions {
 	}
 	o.BlockSize = normaliseBlockSize(o.BlockSize)
 	return o
+}
+
+// strategy is the picker policy these options select.
+func (o DownloadOptions) strategy() Strategy {
+	if o.Sequential {
+		return Sequential
+	}
+	return RarestFirst
 }
 
 // download is the shared state of one Download call: piece
@@ -358,7 +377,7 @@ func (n *Node) Download(ctx context.Context, addrs []string, opts DownloadOption
 		peersDone: make(chan struct{}),
 		wanted:    wanted,
 		wantedSet: wantedSet,
-		picker:    NewPicker(len(n.m.Pieces)),
+		picker:    NewPickerWithStrategy(len(n.m.Pieces), opts.strategy()),
 		inflight:  make(map[int]map[*dlPeer]time.Time),
 		peers:     make(map[*dlPeer]struct{}),
 		webClaims: make(map[int]bool),

@@ -238,11 +238,15 @@ func cmdSeed(args []string, out io.Writer) error {
 	noPEX := fs.Bool("no-pex", false, "disable peer exchange: do not gossip or learn peer addresses")
 	var trustedKeys repeatFlag
 	fs.Var(&trustedKeys, "trusted-key", "publisher public key (hex) the manifest must be signed by (repeatable)")
+	goalFlags := registerSeedGoalFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 2 {
-		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-peer host:port ...] [-tracker url] [-dht host:port ...] [-dht-known file] [-announce host:port] [-no-pex] [-trusted-key hex ...] [-dir pieces] <manifest.json> <file|dir>")
+		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-peer host:port ...] [-tracker url] [-dht host:port ...] [-dht-known file] [-announce host:port] [-no-pex] [-trusted-key hex ...] [-until-ratio n] [-seed-time d] [-dir pieces] <manifest.json> <file|dir>")
+	}
+	if err := goalFlags.check(); err != nil {
+		return err
 	}
 	node, err := openNode(fs.Arg(0), *dir)
 	if err != nil {
@@ -262,10 +266,16 @@ func cmdSeed(args []string, out io.Writer) error {
 		return err
 	}
 	m := node.Manifest()
-	fmt.Fprintf(out, "seeding %s (%d pieces, root %s) on %s — Ctrl-C to stop\n",
-		m.Name, len(m.Pieces), m.RootHash, ln.Addr())
+	goal := goalFlags.goal(m.Size)
+	fmt.Fprintf(out, "seeding %s (%d pieces, root %s) on %s — %s\n",
+		m.Name, len(m.Pieces), m.RootHash, ln.Addr(), describeSeedGoal(goal))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	// A seed goal ends serving exactly as Ctrl-C does — tracker
+	// stopped event, DHT save, final totals — only the reason
+	// printed at the end differs.
+	ctx, goalReason, cancelGoal := startSeedGoal(ctx, node, goal)
+	defer cancelGoal()
 	// Peer exchange gossips the address peers should dial, so it
 	// needs the announce address even without a tracker or DHT.
 	announceAddr, err := resolveAnnounceAddr(ln.Addr(), *announce)
@@ -316,8 +326,8 @@ func cmdSeed(args []string, out io.Writer) error {
 				return
 			case <-ticker.C:
 				s := node.Stats()
-				fmt.Fprintf(out, "peers %d, uploaded %s, downloaded %s\n",
-					len(s.Peers), humanBytes(s.Uploaded), humanBytes(s.Downloaded))
+				fmt.Fprintf(out, "peers %d, uploaded %s%s, downloaded %s\n",
+					len(s.Peers), humanBytes(s.Uploaded), ratioSuffix(goal, s.Uploaded), humanBytes(s.Downloaded))
 			}
 		}
 	}()
@@ -327,8 +337,13 @@ func cmdSeed(args []string, out io.Writer) error {
 	}
 	finishAnnounce()
 	s := node.Stats()
-	fmt.Fprintf(out, "stopped: uploaded %s, downloaded %s\n",
-		humanBytes(s.Uploaded), humanBytes(s.Downloaded))
+	if reason, ok := seedGoalStopped(goalReason); ok {
+		fmt.Fprintf(out, "seed goal reached (%s): uploaded %s%s, downloaded %s\n",
+			reason, humanBytes(s.Uploaded), ratioSuffix(goal, s.Uploaded), humanBytes(s.Downloaded))
+	} else {
+		fmt.Fprintf(out, "stopped: uploaded %s%s, downloaded %s\n",
+			humanBytes(s.Uploaded), ratioSuffix(goal, s.Uploaded), humanBytes(s.Downloaded))
+	}
 	if s.PeerExchangeLearned > 0 || s.KnownPeers > 0 {
 		fmt.Fprintf(out, "peer exchange: learned %d peer(s), %d known\n",
 			s.PeerExchangeLearned, s.KnownPeers)

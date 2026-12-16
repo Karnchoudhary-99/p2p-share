@@ -8,7 +8,7 @@
 //
 // The layout follows the BitTorrent magnet convention:
 //
-//	magnet:?xt=urn:p2p-share:<root-hash-hex>&dn=<name>&tr=<tracker>&x.pe=<peer>&ws=<web-seed>
+//	magnet:?xt=urn:p2p-share:<root-hash-hex>&dn=<name>&tr=<tracker>&x.pe=<peer>&ws=<web-seed>&x.pk=<signer-key>
 //
 // Only xt is required. dn is a display hint, never a path to write to
 // without sanitising. tr, x.pe and ws (the BitTorrent web-seed
@@ -60,6 +60,14 @@ type Link struct {
 	// itself, so a magnet still needs a peer, tracker or DHT node
 	// for metadata unless the manifest is already cached.
 	WebSeeds []string
+	// TrustedKey is the optional publisher public key (x.pk),
+	// 64 lowercase hex chars. When present, the leecher must
+	// require the fetched/cached manifest to be signed by this
+	// key: the link then pins not just the content (xt) but who
+	// released it, so a peer cannot substitute a manifest for
+	// other content signed by someone else. A link built from a
+	// signed manifest carries its signer automatically.
+	TrustedKey string
 }
 
 // IsMagnet reports whether s looks like a magnet URI at all, so the
@@ -80,7 +88,8 @@ func FromManifestWithHints(m *manifest.Manifest, trackers, peers, webSeeds []str
 	if err := m.Validate(); err != nil {
 		return nil, err
 	}
-	l := &Link{RootHash: m.RootHash, Name: m.Name, Trackers: trackers, Peers: peers, WebSeeds: webSeeds}
+	l := &Link{RootHash: m.RootHash, Name: m.Name, Trackers: trackers, Peers: peers, WebSeeds: webSeeds,
+		TrustedKey: m.SignerPublicKey()}
 	if err := l.validate(); err != nil {
 		return nil, err
 	}
@@ -103,6 +112,9 @@ func (l *Link) String() string {
 	}
 	for _, ws := range l.WebSeeds {
 		q.Add("ws", ws)
+	}
+	if l.TrustedKey != "" {
+		q.Set("x.pk", l.TrustedKey)
 	}
 	// url.Values.Encode sorts keys; magnet readers do not care, and
 	// a stable rendering keeps links diffable and testable.
@@ -131,12 +143,16 @@ func Parse(s string) (*Link, error) {
 	if !ok {
 		return nil, fmt.Errorf("xt %q is not a %s URN", xts[0], URNPrefix)
 	}
+	if pks := q["x.pk"]; len(pks) > 1 {
+		return nil, fmt.Errorf("magnet link must carry at most one x.pk parameter, got %d", len(pks))
+	}
 	l := &Link{
-		RootHash: strings.ToLower(root),
-		Name:     q.Get("dn"),
-		Trackers: dedupe(q["tr"]),
-		Peers:    dedupe(q["x.pe"]),
-		WebSeeds: dedupe(q["ws"]),
+		RootHash:   strings.ToLower(root),
+		Name:       q.Get("dn"),
+		Trackers:   dedupe(q["tr"]),
+		Peers:      dedupe(q["x.pe"]),
+		WebSeeds:   dedupe(q["ws"]),
+		TrustedKey: strings.ToLower(q.Get("x.pk")),
 	}
 	if err := l.validate(); err != nil {
 		return nil, err
@@ -177,6 +193,12 @@ func (l *Link) validate() error {
 		if err := validWebSeed(ws); err != nil {
 			return err
 		}
+	}
+	if l.TrustedKey != "" && !validRootHash(l.TrustedKey) {
+		// Same shape as a root hash: 32 bytes, hex-encoded. A
+		// malformed trust pin must fail loudly, never be dropped
+		// into an unpinned download.
+		return fmt.Errorf("trusted key %q is not 64 hex characters", l.TrustedKey)
 	}
 	return nil
 }

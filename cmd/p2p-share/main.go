@@ -675,6 +675,7 @@ func cmdGet(args []string, out io.Writer) error {
 	fs.Var(&webSeeds, "webseed", "http(s) URL hosting the file/stream; pieces are range-fetched and hash-verified (repeatable)")
 	requestTimeout := fs.Duration("request-timeout", 30*time.Second, "free a piece for another peer after this long unanswered")
 	noEndgame := fs.Bool("no-endgame", false, "do not duplicate-request the last pieces (saves duplicate traffic)")
+	sequential := fs.Bool("sequential", false, "fetch pieces in order, lowest first, so the start of the file lands first (default: rarest-first, better for the swarm)")
 	maxUp := fs.String("max-upload", "", "upload cap while serving pieces during the download, e.g. 500KB (default unlimited)")
 	maxDown := fs.String("max-download", "", "download cap, e.g. 2MiB (default unlimited)")
 	listen := fs.String("listen", "", "also listen on host:port while downloading, so other peers can connect and peer exchange can pass our address on")
@@ -688,7 +689,7 @@ func cmdGet(args []string, out io.Writer) error {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url] [-dht host:port ...] [-dht-known file] [-webseed url ...] [-only path ...] [-listen host:port] [-no-pex] [-max-peers n] [-o out] [-dir pieces] <manifest.json|magnet-link>")
+		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url] [-dht host:port ...] [-dht-known file] [-webseed url ...] [-only path ...] [-sequential] [-listen host:port] [-no-pex] [-max-peers n] [-o out] [-dir pieces] <manifest.json|magnet-link>")
 	}
 	if *maxPeers < 0 {
 		return fmt.Errorf("-max-peers must not be negative")
@@ -794,8 +795,12 @@ func cmdGet(args []string, out io.Writer) error {
 			return fmt.Errorf("no peers or web seeds: pass -peer, -tracker, -dht, -dht-known or -webseed (%d pieces are missing)",
 				len(node.Store().MissingPieces(wantedOrAll(wanted, len(m.Pieces)))))
 		}
-		fmt.Fprintf(out, "downloading %s: %d pieces missing, %d peer(s), %d web seed(s)\n",
-			m.Name, len(node.Store().MissingPieces(wantedOrAll(wanted, len(m.Pieces)))), len(peers), len(webSeeds))
+		order := "rarest-first"
+		if *sequential {
+			order = "sequential"
+		}
+		fmt.Fprintf(out, "downloading %s: %d pieces missing, %d peer(s), %d web seed(s), %s order\n",
+			m.Name, len(node.Store().MissingPieces(wantedOrAll(wanted, len(m.Pieces)))), len(peers), len(webSeeds), order)
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer stop()
 		if *listen != "" {
@@ -825,6 +830,7 @@ func cmdGet(args []string, out io.Writer) error {
 		err := node.Download(ctx, peers, swarm.DownloadOptions{
 			RequestTimeout:  *requestTimeout,
 			NoEndgame:       *noEndgame,
+			Sequential:      *sequential,
 			BlockSize:       blockBytes,
 			NoBlocks:        *noBlocks,
 			NoPartialResume: *noPartialResume,

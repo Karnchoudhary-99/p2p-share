@@ -236,14 +236,19 @@ func cmdSeed(args []string, out io.Writer) error {
 	var seedPeers repeatFlag
 	fs.Var(&seedPeers, "peer", "existing swarm peer host:port to connect to outbound (repeatable); peer exchange then introduces both sides to the rest of the swarm")
 	noPEX := fs.Bool("no-pex", false, "disable peer exchange: do not gossip or learn peer addresses")
+	var trustedKeys repeatFlag
+	fs.Var(&trustedKeys, "trusted-key", "publisher public key (hex) the manifest must be signed by (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 2 {
-		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-peer host:port ...] [-tracker url] [-dht host:port ...] [-dht-known file] [-announce host:port] [-no-pex] [-dir pieces] <manifest.json> <file|dir>")
+		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-peer host:port ...] [-tracker url] [-dht host:port ...] [-dht-known file] [-announce host:port] [-no-pex] [-trusted-key hex ...] [-dir pieces] <manifest.json> <file|dir>")
 	}
 	node, err := openNode(fs.Arg(0), *dir)
 	if err != nil {
+		return err
+	}
+	if err := enforceTrusted(out, node.Manifest(), trustedKeys); err != nil {
 		return err
 	}
 	if err := applyBandwidth(out, node, *maxUp, *maxDown); err != nil {
@@ -704,11 +709,13 @@ func cmdGet(args []string, out io.Writer) error {
 	noBlocks := fs.Bool("no-blocks", false, "fetch whole pieces only, never block requests (cannot fetch pieces over 16 MiB)")
 	noPartialResume := fs.Bool("no-partial-resume", false, "do not persist/resume half-fetched pieces; an interrupted get re-fetches their blocks")
 	maxPeers := fs.Int("max-peers", 0, "cap on peers dialled in total, including peer-exchange discoveries (default 50)")
+	var trustedKeys repeatFlag
+	fs.Var(&trustedKeys, "trusted-key", "publisher public key (hex) the manifest must be signed by (repeatable); a magnet link's x.pk pin is always enforced")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url] [-dht host:port ...] [-dht-known file] [-webseed url ...] [-only path ...] [-sequential] [-listen host:port] [-no-pex] [-max-peers n] [-o out] [-dir pieces] <manifest.json|magnet-link>")
+		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url] [-dht host:port ...] [-dht-known file] [-webseed url ...] [-only path ...] [-sequential] [-listen host:port] [-no-pex] [-max-peers n] [-trusted-key hex ...] [-o out] [-dir pieces] <manifest.json|magnet-link>")
 	}
 	if *maxPeers < 0 {
 		return fmt.Errorf("-max-peers must not be negative")
@@ -733,7 +740,12 @@ func cmdGet(args []string, out io.Writer) error {
 		peers = mergePeers(peers, link.Peers)
 		trackers = mergePeers(trackers, link.Trackers)
 		webSeeds = mergePeers(webSeeds, link.WebSeeds)
-		m, discovered, err := resolveMagnetManifest(out, link, peers, trackers, dhtBoot, *dhtKnown, *dir)
+		if link.TrustedKey != "" {
+			// The link pins its publisher: enforce it alongside
+			// any -trusted-key flags, never instead of them.
+			trustedKeys = mergePeers(trustedKeys, []string{link.TrustedKey})
+		}
+		m, discovered, err := resolveMagnetManifest(out, link, peers, trackers, dhtBoot, *dhtKnown, *dir, trustedKeys)
 		if err != nil {
 			return err
 		}
@@ -755,6 +767,9 @@ func cmdGet(args []string, out io.Writer) error {
 	}
 	node.ConfigurePeerExchange(!*noPEX)
 	m := node.Manifest()
+	if err := enforceTrusted(out, m, trustedKeys); err != nil {
+		return err
+	}
 	// Resolve the selection before touching the network: a typo'd
 	// -only must fail fast, not after a download.
 	var sel *manifest.Selection
@@ -1067,13 +1082,17 @@ func clampInterval(seconds int) time.Duration {
 // is verified against the link's root hash inside FetchManifest, so
 // no peer can substitute different content. It also returns any
 // tracker-discovered peers so the download can reuse them.
-func resolveMagnetManifest(out io.Writer, link *magnet.Link, peers, trackers, dhtBoot []string, dhtKnown, dir string) (*manifest.Manifest, []string, error) {
+func resolveMagnetManifest(out io.Writer, link *magnet.Link, peers, trackers, dhtBoot []string, dhtKnown, dir string, trusted []string) (*manifest.Manifest, []string, error) {
 	storeDir := dir
 	if storeDir == "" {
 		storeDir = filepath.Join(".p2p-share", link.RootHash[:12])
 	}
 	cachePath := filepath.Join(storeDir, "manifest.json")
-	if m, err := manifest.Load(cachePath); err == nil && m.RootHash == link.RootHash {
+	if m, err := manifest.Load(cachePath); err == nil && m.RootHash == link.RootHash &&
+		m.RequireTrustedSigner(trusted) == nil {
+		// A cached manifest that fails the trust requirement
+		// (e.g. cached unsigned before the link gained a pin)
+		// is not used; a signed copy is fetched instead.
 		fmt.Fprintf(out, "using cached manifest for %s (root %s)\n", m.Name, m.RootHash)
 		return m, nil, nil
 	}
@@ -1104,6 +1123,11 @@ func resolveMagnetManifest(out io.Writer, link *magnet.Link, peers, trackers, dh
 	defer stop()
 	m, err := swarm.FetchManifest(ctx, link.RootHash, peers, swarm.DefaultMetadataTimeout)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := m.RequireTrustedSigner(trusted); err != nil {
+		// Never cache a manifest that failed the trust check:
+		// the next run must not inherit it as "already fetched".
 		return nil, nil, err
 	}
 	fmt.Fprintf(out, "manifest fetched: %s (%d pieces, %d bytes)\n", m.Name, len(m.Pieces), m.Size)

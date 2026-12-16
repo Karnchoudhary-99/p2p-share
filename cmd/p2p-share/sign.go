@@ -110,3 +110,26 @@ func signWithKeyFile(m *manifest.Manifest, path string) error {
 	}
 	return m.Sign(priv)
 }
+
+// enforceTrusted applies a -trusted-key decision (plus any magnet
+// x.pk pin, already merged into trusted by the caller) to a
+// manifest about to be seeded or downloaded. Malformed keys fail
+// before anything else, so a typo'd pin can never degrade into an
+// unpinned transfer. On success with a requirement in force, the
+// verified signer is reported — trust decisions should be visible
+// in the output, not silent.
+func enforceTrusted(out io.Writer, m *manifest.Manifest, trusted []string) error {
+	for _, t := range trusted {
+		if _, err := manifest.ParsePublicKey(t); err != nil {
+			return fmt.Errorf("-trusted-key: %w", err)
+		}
+	}
+	if err := m.RequireTrustedSigner(trusted); err != nil {
+		return err
+	}
+	if len(trusted) > 0 {
+		fmt.Fprintf(out, "publisher signature verified (signer %s, fingerprint %s)\n",
+			m.SignerPublicKey(), m.SignerFingerprint())
+	}
+	return nil
+}

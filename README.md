@@ -72,6 +72,9 @@ missing until each peer can reassemble and verify the whole file.
       seeders announce to all, leechers ask all and merge the
       peer lists, one dead tracker hides nobody
       (spec: [docs/multi-tracker.md](docs/multi-tracker.md))
+- [x] Inbound connection limits: total and per-IP caps enforced
+      before the handshake, so a silent-socket flood cannot crowd
+      out honest leechers (spec: [docs/connection-limits.md](docs/connection-limits.md))
 - [ ] Self-review checklist + public flip
 
 ## Design notes
@@ -213,6 +216,14 @@ missing until each peer can reassemble and verify the whole file.
   exiting with every piece it fetched. When a goal fires the
   listener closes, announces withdraw, and peers still downloading
   are let finish (30 s drain cap) rather than cut mid-transfer.
+- A listener must not accept work without bound
+  ([docs/connection-limits.md](docs/connection-limits.md)):
+  inbound connections are capped in total (100) and per IP (20),
+  the slot is reserved before the handshake so silent sockets
+  count too, and over-cap arrivals are closed unhandshaken rather
+  than queued. `-max-inbound`/`-max-inbound-per-ip` on `seed` and
+  `get` tune or disable (`-1`) the caps; outbound dials are never
+  counted, and refusals are reported in the run summary.
 - The wire protocol ([docs/protocol.md](docs/protocol.md)) pins each
   connection to one manifest root hash in the handshake, frames every
   message with a length prefix (zero length = keep-alive), caps
@@ -284,6 +295,8 @@ bash examples/demo-check.sh
 bash examples/demo-sequential.sh
 bash examples/demo-signed.sh
 bash examples/demo-seed-goals.sh
+bash examples/demo-multi-tracker.sh
+bash examples/demo-connection-limits.sh
 
 # Or fetch in order, start of the file first (preview/streaming):
 go run ./cmd/p2p-share get -peer 127.0.0.1:6881 -sequential -o hello-copy.txt examples/hello.manifest.json
@@ -297,6 +310,9 @@ go run ./cmd/p2p-share get -trusted-key <publisher-public-key-hex> -peer 127.0.0
 # on your own — or keep seeding after a download until ratio 1:
 go run ./cmd/p2p-share seed -until-ratio 2 -seed-time 2h examples/hello.manifest.json examples/hello.txt
 go run ./cmd/p2p-share get -peer 127.0.0.1:6881 -seed-after -until-ratio 1 -o hello-copy.txt examples/hello.manifest.json
+
+# Bound who can connect to your seeder (defaults: 100 total, 20 per IP):
+go run ./cmd/p2p-share seed -max-inbound 10 -max-inbound-per-ip 3 examples/hello.manifest.json examples/hello.txt
 
 # Deep-check the local piece store; -repair removes proven-bad files:
 go run ./cmd/p2p-share check examples/hello.manifest.json

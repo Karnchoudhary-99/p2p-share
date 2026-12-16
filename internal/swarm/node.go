@@ -119,6 +119,11 @@ type Node struct {
 	// stored, so a running Download can notice completion arriving
 	// over an inbound connection instead of its own dialled peers.
 	acquired chan struct{}
+
+	// inbound caps simultaneous inbound connections (see
+	// limits.go). It has its own mutex: reservations happen on
+	// the accept path, before a connection joins peers.
+	inbound *connLimiter
 }
 
 // connState is the Node's view of one live connection for choking
@@ -160,7 +165,8 @@ func New(m *manifest.Manifest, st *store.Store) (*Node, error) {
 		knownPeers:        make(map[string]time.Time),
 		keepAliveInterval: DefaultKeepAliveInterval,
 		choker:            newChoker(ChokeConfig{}),
-		acquired:          make(chan struct{}, 1)}, nil
+		acquired:          make(chan struct{}, 1),
+		inbound:           newConnLimiter(ConnectionLimits{})}, nil
 }
 
 // ConfigureChoking replaces the tit-for-tat policy parameters.
@@ -283,7 +289,16 @@ type Stats struct {
 	PeerExchangeLearned  int64
 	PeerExchangeDialed   int64
 	KnownPeers           int
-	Peers                []PeerStats
+	// InboundConnections is how many inbound slots are occupied
+	// right now (handshaking connections included);
+	// MaxInbound/MaxInboundPerIP are the effective caps (0 = no
+	// cap); InboundRefused counts connections turned away by the
+	// caps over the node's lifetime.
+	InboundConnections int
+	MaxInbound         int
+	MaxInboundPerIP    int
+	InboundRefused     int64
+	Peers              []PeerStats
 }
 
 // Stats snapshots transfer totals and per-peer state.
@@ -293,6 +308,7 @@ func (n *Node) Stats() Stats {
 	defer n.mu.Unlock()
 	upRate, upWaits, upWait := n.upLimit.snapshot()
 	downRate, downWaits, downWait := n.downLimit.snapshot()
+	inboundLive, inboundLimits, inboundRefused := n.inbound.snapshot()
 	s := Stats{Uploaded: n.totalUp, Downloaded: n.totalDown,
 		UploadLimit: upRate, DownloadLimit: downRate,
 		ThrottleWaits:        upWaits + downWaits,
@@ -311,7 +327,11 @@ func (n *Node) Stats() Stats {
 		PeerExchangeReceived: n.pexReceived,
 		PeerExchangeLearned:  n.pexLearned,
 		PeerExchangeDialed:   n.pexDialed,
-		KnownPeers:           len(n.knownPeers)}
+		KnownPeers:           len(n.knownPeers),
+		InboundConnections:   inboundLive,
+		MaxInbound:           inboundLimits.MaxInbound,
+		MaxInboundPerIP:      inboundLimits.MaxInboundPerIP,
+		InboundRefused:       inboundRefused}
 	for c, st := range n.peers {
 		s.Peers = append(s.Peers, PeerStats{
 			Addr:       c.RemoteAddr().String(),
@@ -327,6 +347,14 @@ func (n *Node) Stats() Stats {
 	// stats see a stable list between snapshots.
 	sort.Slice(s.Peers, func(i, j int) bool { return s.Peers[i].Addr < s.Peers[j].Addr })
 	return s
+}
+
+// ConfigureConnectionLimits replaces the inbound connection caps
+// (see ConnectionLimits). Safe to call while serving: live
+// connections are never dropped, only new arrivals are judged
+// against the new caps.
+func (n *Node) ConfigureConnectionLimits(limits ConnectionLimits) {
+	n.inbound.configure(limits)
 }
 
 // ConfigureKeepAlive sets how often idle connections send a
@@ -600,7 +628,18 @@ func (n *Node) Serve(ctx context.Context, ln net.Listener) error {
 // returns when the peer disconnects, violates the protocol, or ctx
 // is cancelled (which closes the connection). The connection is
 // always closed on return.
+//
+// The inbound slot is reserved before the handshake, so a client
+// that connects and stays silent still occupies (and is bounded
+// by) the caps; a connection over the cap is closed unhandshaken
+// and HandleConn returns ErrTooManyInboundConnections.
 func (n *Node) HandleConn(ctx context.Context, raw net.Conn) error {
+	release, ok := n.inbound.reserve(raw.RemoteAddr())
+	if !ok {
+		raw.Close()
+		return ErrTooManyInboundConnections
+	}
+	defer release()
 	c, err := peer.ExchangeHandshake(raw, n.root, n.id, HandshakeTimeout)
 	if err != nil {
 		return err

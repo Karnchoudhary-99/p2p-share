@@ -240,5 +240,6 @@ func seedAfterDownload(ctx, serveCtx context.Context, out io.Writer, node *swarm
 		fmt.Fprintf(out, "stopped seeding: uploaded %s%s, downloaded %s\n",
 			humanBytes(s.Uploaded), ratioSuffix(goal, s.Uploaded), humanBytes(s.Downloaded))
 	}
+	reportInboundRefused(out, s)
 	return nil
 }

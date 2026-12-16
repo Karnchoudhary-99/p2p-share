@@ -240,13 +240,17 @@ func cmdSeed(args []string, out io.Writer) error {
 	var trustedKeys repeatFlag
 	fs.Var(&trustedKeys, "trusted-key", "publisher public key (hex) the manifest must be signed by (repeatable)")
 	goalFlags := registerSeedGoalFlags(fs)
+	connLimits := registerConnLimitFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 2 {
-		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-peer host:port ...] [-tracker url ...] [-dht host:port ...] [-dht-known file] [-announce host:port] [-no-pex] [-trusted-key hex ...] [-until-ratio n] [-seed-time d] [-dir pieces] <manifest.json> <file|dir>")
+		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-peer host:port ...] [-tracker url ...] [-dht host:port ...] [-dht-known file] [-announce host:port] [-no-pex] [-trusted-key hex ...] [-until-ratio n] [-seed-time d] [-max-inbound n] [-max-inbound-per-ip n] [-dir pieces] <manifest.json> <file|dir>")
 	}
 	if err := goalFlags.check(); err != nil {
+		return err
+	}
+	if err := connLimits.check(); err != nil {
 		return err
 	}
 	// A typo'd tracker fails before the import and listen, not
@@ -265,6 +269,7 @@ func cmdSeed(args []string, out io.Writer) error {
 	if err := applyBandwidth(out, node, *maxUp, *maxDown); err != nil {
 		return err
 	}
+	connLimits.apply(out, node)
 	if err := node.Store().ImportPath(fs.Arg(1)); err != nil {
 		return err
 	}
@@ -374,6 +379,7 @@ func cmdSeed(args []string, out io.Writer) error {
 		fmt.Fprintf(out, "peer exchange: learned %d peer(s), %d known\n",
 			s.PeerExchangeLearned, s.KnownPeers)
 	}
+	reportInboundRefused(out, s)
 	return nil
 }
 
@@ -759,16 +765,20 @@ func cmdGet(args []string, out io.Writer) error {
 	fs.Var(&trustedKeys, "trusted-key", "publisher public key (hex) the manifest must be signed by (repeatable); a magnet link's x.pk pin is always enforced")
 	seedAfter := fs.Bool("seed-after", false, "keep seeding after the download completes, until -until-ratio/-seed-time or Ctrl-C (listens on -listen, default :6881)")
 	goalFlags := registerSeedGoalFlags(fs)
+	connLimits := registerConnLimitFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url ...] [-dht host:port ...] [-dht-known file] [-webseed url ...] [-only path ...] [-sequential] [-listen host:port] [-no-pex] [-max-peers n] [-trusted-key hex ...] [-seed-after [-until-ratio n] [-seed-time d]] [-o out] [-dir pieces] <manifest.json|magnet-link>")
+		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url ...] [-dht host:port ...] [-dht-known file] [-webseed url ...] [-only path ...] [-sequential] [-listen host:port] [-no-pex] [-max-peers n] [-trusted-key hex ...] [-seed-after [-until-ratio n] [-seed-time d]] [-max-inbound n] [-max-inbound-per-ip n] [-o out] [-dir pieces] <manifest.json|magnet-link>")
 	}
 	if *maxPeers < 0 {
 		return fmt.Errorf("-max-peers must not be negative")
 	}
 	if err := goalFlags.check(); err != nil {
+		return err
+	}
+	if err := connLimits.check(); err != nil {
 		return err
 	}
 	if goalFlags.set() && !*seedAfter {
@@ -821,6 +831,9 @@ func cmdGet(args []string, out io.Writer) error {
 	if err := applyBandwidth(out, node, *maxUp, *maxDown); err != nil {
 		return err
 	}
+	// The caps guard the -listen socket while downloading and
+	// keep guarding it through -seed-after: same node, same caps.
+	connLimits.apply(out, node)
 	node.ConfigurePeerExchange(!*noPEX)
 	m := node.Manifest()
 	if err := enforceTrusted(out, m, trustedKeys); err != nil {
@@ -992,6 +1005,7 @@ func cmdGet(args []string, out io.Writer) error {
 			fmt.Fprintf(out, "partial resume: %d block(s) could not be saved for resume\n",
 				s.PartialSaveFailures)
 		}
+		reportInboundRefused(out, s)
 	}
 	contentBytes := m.Size
 	if sel != nil {

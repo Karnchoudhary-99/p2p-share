@@ -137,6 +137,35 @@ func ratioSuffix(goal swarm.SeedGoal, uploaded int64) string {
 	return fmt.Sprintf(" (ratio %.2f)", goal.RatioFor(uploaded))
 }
 
+// seedDrainTimeout caps how long a reached seed goal waits for
+// interested peers to finish before disconnecting them anyway.
+// The goal is a stopping rule, not a promise to complete every
+// leecher: the drain exists so a peer a few pieces from done is
+// not cut mid-transfer, and so the last pieces sent are read
+// before the socket closes.
+const seedDrainTimeout = 30 * time.Second
+
+// drainInterestedPeers waits, up to timeout, for peers still
+// downloading from node to finish and disconnect. Callers close
+// the listener and withdraw tracker/DHT announces first, so no new
+// peer joins during the drain; uninterested peers never block it.
+func drainInterestedPeers(out io.Writer, node *swarm.Node, timeout time.Duration) {
+	interested := node.InterestedPeers()
+	if interested == 0 {
+		return
+	}
+	fmt.Fprintf(out, "letting %d interested peer(s) finish (up to %s)\n", interested, timeout)
+	deadline := time.Now().Add(timeout)
+	for node.InterestedPeers() > 0 {
+		if time.Now().After(deadline) {
+			fmt.Fprintf(out, "drain timed out with %d interested peer(s) still connected\n",
+				node.InterestedPeers())
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 // seedAfterDownload is the seeding phase of `get -seed-after`: the
 // download is assembled, and instead of exiting — taking every
 // piece it just fetched out of the swarm — the node keeps serving
@@ -151,7 +180,7 @@ func ratioSuffix(goal swarm.SeedGoal, uploaded int64) string {
 // Uploads from the download phase count toward the ratio: they
 // served the swarm exactly as seeding-phase uploads do, so a
 // leecher that already uploaded its goal stops at once.
-func seedAfterDownload(ctx context.Context, out io.Writer, node *swarm.Node, ln net.Listener, announceAddr string, peers, trackers, dhtBoot []string, dhtKnown string, goal swarm.SeedGoal) error {
+func seedAfterDownload(ctx, serveCtx context.Context, out io.Writer, node *swarm.Node, ln net.Listener, announceAddr string, peers, trackers, dhtBoot []string, dhtKnown string, goal swarm.SeedGoal) error {
 	m := node.Manifest()
 	goalCtx, goalReason, cancelGoal := startSeedGoal(ctx, node, goal)
 	defer cancelGoal()
@@ -178,7 +207,7 @@ func seedAfterDownload(ctx context.Context, out io.Writer, node *swarm.Node, ln 
 		if peerAddr == announceAddr {
 			continue
 		}
-		go connectSeedPeer(goalCtx, out, node, peerAddr)
+		go connectSeedPeer(goalCtx, serveCtx, out, node, peerAddr)
 	}
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
@@ -195,11 +224,21 @@ func seedAfterDownload(ctx context.Context, out io.Writer, node *swarm.Node, ln 
 		}
 	}()
 	<-goalCtx.Done()
+	reason, goalMet := seedGoalStopped(goalReason)
+	if goalMet {
+		// No new peers from here: close the listener and
+		// withdraw announces before draining, so the drain
+		// only ever shrinks.
+		ln.Close()
+	}
 	for _, finish := range finishes {
 		finish()
 	}
+	if goalMet {
+		drainInterestedPeers(out, node, seedDrainTimeout)
+	}
 	s = node.Stats()
-	if reason, ok := seedGoalStopped(goalReason); ok {
+	if goalMet {
 		fmt.Fprintf(out, "seed goal reached (%s): uploaded %s%s, downloaded %s\n",
 			reason, humanBytes(s.Uploaded), ratioSuffix(goal, s.Uploaded), humanBytes(s.Downloaded))
 	} else {

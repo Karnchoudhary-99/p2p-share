@@ -289,8 +289,10 @@ func cmdSeed(args []string, out io.Writer) error {
 	// Join an existing swarm outbound if asked. A peer being down
 	// never stops seeding: the connection retries in the
 	// background, and inbound peers are served regardless.
+	serveCtx, cancelServe := context.WithCancel(context.Background())
+	defer cancelServe()
 	for _, peerAddr := range seedPeers {
-		go connectSeedPeer(ctx, out, node, peerAddr)
+		go connectSeedPeer(ctx, serveCtx, out, node, peerAddr)
 	}
 	finishAnnounce := func() {}
 	if *trackerURL != "" || len(dhtBoot) > 0 || *dhtKnown != "" {
@@ -331,13 +333,34 @@ func cmdSeed(args []string, out io.Writer) error {
 			}
 		}
 	}()
-	if err := node.Serve(ctx, ln); err != nil && !errors.Is(err, context.Canceled) {
-		finishAnnounce()
-		return err
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- node.Serve(serveCtx, ln) }()
+	var reason swarm.SeedGoalReason
+	goalMet := false
+	select {
+	case err := <-serveErr:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			finishAnnounce()
+			return err
+		}
+	case <-ctx.Done():
+		// Ctrl-C or seed goal. Only a goal drains: an interrupt
+		// means stop now. On a goal the listener closes and
+		// announces withdraw first, then interested peers are
+		// let finish before connections are cut.
+		reason, goalMet = seedGoalStopped(goalReason)
+		if goalMet {
+			ln.Close()
+			finishAnnounce()
+			drainInterestedPeers(out, node, seedDrainTimeout)
+		} else {
+			finishAnnounce()
+		}
+		cancelServe()
+		<-serveErr
 	}
-	finishAnnounce()
 	s := node.Stats()
-	if reason, ok := seedGoalStopped(goalReason); ok {
+	if goalMet {
 		fmt.Fprintf(out, "seed goal reached (%s): uploaded %s%s, downloaded %s\n",
 			reason, humanBytes(s.Uploaded), ratioSuffix(goal, s.Uploaded), humanBytes(s.Downloaded))
 	} else {
@@ -357,15 +380,19 @@ func cmdSeed(args []string, out io.Writer) error {
 // known peers, so two seeders that connect once can introduce
 // every future leecher to both. Failures are reported, never
 // fatal — seeding inbound peers continues either way.
-func connectSeedPeer(ctx context.Context, out io.Writer, node *swarm.Node, addr string) {
+// retryCtx bounds reconnecting (it ends at Ctrl-C or when a seed
+// goal fires); connCtx bounds each connection itself and outlives
+// retryCtx by the seed-goal drain, so an interested peer on an
+// outbound connection is let finish like an inbound one.
+func connectSeedPeer(retryCtx, connCtx context.Context, out io.Writer, node *swarm.Node, addr string) {
 	for {
-		err := node.Connect(ctx, addr)
-		if ctx.Err() != nil {
+		err := node.Connect(connCtx, addr)
+		if retryCtx.Err() != nil {
 			return
 		}
 		fmt.Fprintf(out, "peer %s connection ended: %v (retrying in 5s)\n", addr, err)
 		select {
-		case <-ctx.Done():
+		case <-retryCtx.Done():
 			return
 		case <-time.After(5 * time.Second):
 		}
@@ -860,6 +887,7 @@ func cmdGet(args []string, out io.Writer) error {
 	}
 	var ln net.Listener
 	var announceAddr string
+	var serveCtx context.Context
 	if listenAddr != "" && (!held || *seedAfter) {
 		var err error
 		ln, err = net.Listen("tcp", listenAddr)
@@ -875,7 +903,8 @@ func cmdGet(args []string, out io.Writer) error {
 			ln.Close()
 			return err
 		}
-		serveCtx, cancelServe := context.WithCancel(ctx)
+		var cancelServe context.CancelFunc
+		serveCtx, cancelServe = context.WithCancel(ctx)
 		defer cancelServe()
 		go func() { _ = node.Serve(serveCtx, ln) }()
 		if held {
@@ -984,7 +1013,7 @@ func cmdGet(args []string, out io.Writer) error {
 	// the rest of the swarm, and a seeder that rejoins them can
 	// introduce the next leecher to all of it.
 	seedPeers := mergePeers(peers, node.KnownPeers())
-	return seedAfterDownload(ctx, out, node, ln, announceAddr, seedPeers, trackers, dhtBoot, *dhtKnown, goalFlags.goal(contentBytes))
+	return seedAfterDownload(ctx, serveCtx, out, node, ln, announceAddr, seedPeers, trackers, dhtBoot, *dhtKnown, goalFlags.goal(contentBytes))
 }
 
 // assembleHint points at the recovery path when assembly fails:

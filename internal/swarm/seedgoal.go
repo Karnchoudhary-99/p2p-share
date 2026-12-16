@@ -177,3 +177,19 @@ func (n *Node) WatchSeedGoal(ctx context.Context, goal SeedGoal, interval time.D
 	}
 	return WatchSeedGoal(ctx, goal, func() int64 { return n.Stats().Uploaded }, interval)
 }
+
+// InterestedPeers counts connected peers that have announced
+// interest in pieces this node holds. It is the drain condition
+// for a seed goal: when the goal fires, peers still downloading
+// from us are let finish (briefly) instead of being cut
+// mid-transfer, while uninterested peers — fellow seeders — never
+// hold shutdown open.
+func (n *Node) InterestedPeers() int {
+	count := 0
+	for _, peer := range n.Stats().Peers {
+		if peer.Interested {
+			count++
+		}
+	}
+	return count
+}

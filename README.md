@@ -57,6 +57,9 @@ missing until each peer can reassemble and verify the whole file.
 - [x] Store check and repair: `check` re-hashes every held piece,
       replays partials and names clutter; `-repair` removes only
       what the audit proved bad (spec: [docs/store-check.md](docs/store-check.md))
+- [x] Sequential download: `get -sequential` fetches pieces in
+      order so the start of the file lands first, for previewing
+      or streaming (spec: [docs/sequential.md](docs/sequential.md))
 - [ ] Self-review checklist + public flip
 
 ## Design notes
@@ -166,6 +169,14 @@ missing until each peer can reassemble and verify the whole file.
   `check -repair` removes exactly the proven-bad files — corrupt
   pieces are then re-fetched by the next `get` — truncates torn
   partial tails, and never deletes orphan files.
+- Order is a choice ([docs/sequential.md](docs/sequential.md)):
+  rarest-first by default, because scarce pieces should be copied
+  before their holders leave; `get -sequential` fetches lowest
+  piece first instead, so the start of the file lands first for
+  previewing or streaming. Peers and web seeds follow the same
+  order, gaps in what peers claim do not stall it, and the
+  trade-off is stated plainly: sequential leechers all ask for the
+  same pieces, so it is never the default.
 - The wire protocol ([docs/protocol.md](docs/protocol.md)) pins each
   connection to one manifest root hash in the handshake, frames every
   message with a length prefix (zero length = keep-alive), caps
@@ -234,6 +245,10 @@ bash examples/demo-dht-known.sh
 bash examples/demo-blocks.sh
 bash examples/demo-partial-resume.sh
 bash examples/demo-check.sh
+bash examples/demo-sequential.sh
+
+# Or fetch in order, start of the file first (preview/streaming):
+go run ./cmd/p2p-share get -peer 127.0.0.1:6881 -sequential -o hello-copy.txt examples/hello.manifest.json
 
 # Deep-check the local piece store; -repair removes proven-bad files:
 go run ./cmd/p2p-share check examples/hello.manifest.json

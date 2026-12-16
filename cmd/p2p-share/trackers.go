@@ -1,7 +1,10 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io"
+	"sync"
 
 	"github.com/Karnchoudhary-99/p2p-share/internal/tracker"
 )
@@ -54,4 +57,46 @@ func dedupeTrackers(urls []string) []string {
 		out = append(out, key)
 	}
 	return out
+}
+
+// discoverFromTrackers asks every tracker, not just the first
+// that answers: seeders split across trackers (one announced to
+// A, another to B) are all found, and the peer lists merge with
+// duplicates removed. Queries run in parallel so one dead
+// tracker costs its timeout alongside the others, not in front
+// of them. A tracker that fails is reported and skipped; the
+// call only errors when every tracker failed, naming each.
+func discoverFromTrackers(out io.Writer, trackers []string, rootHash string) ([]string, error) {
+	trackers = dedupeTrackers(trackers)
+	type result struct {
+		peers []string
+		err   error
+	}
+	results := make([]result, len(trackers))
+	var wg sync.WaitGroup
+	for i, tr := range trackers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			peers, err := discoverPeers(tr, rootHash)
+			results[i] = result{peers, err}
+		}()
+	}
+	wg.Wait()
+	var peers []string
+	var failures []error
+	for i, r := range results {
+		if r.err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", trackers[i], r.err))
+			continue
+		}
+		peers = mergePeers(peers, r.peers)
+	}
+	if len(failures) == len(trackers) && len(trackers) > 0 {
+		return nil, fmt.Errorf("all %d tracker(s) failed: %w", len(trackers), errors.Join(failures...))
+	}
+	for _, err := range failures {
+		fmt.Fprintf(out, "tracker %v (continuing with the others)\n", err)
+	}
+	return peers, nil
 }

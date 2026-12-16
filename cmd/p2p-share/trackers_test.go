@@ -1,9 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"net/http/httptest"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
+
+	"github.com/Karnchoudhary-99/p2p-share/internal/tracker"
 )
 
 func TestNormalizeTrackersCanonicalisesAndDedupes(t *testing.T) {
@@ -47,5 +53,92 @@ func TestDedupeTrackersKeepsInvalidHints(t *testing.T) {
 	want := []string{"http://127.0.0.1:6969", "not a url"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("dedupeTrackers = %v, want %v", got, want)
+	}
+}
+
+// announceTo registers addr for rootHash on a fresh tracker
+// server and returns its URL.
+func announceTo(t *testing.T, rootHash, addr string) string {
+	t.Helper()
+	srv := httptest.NewServer(tracker.Handler(tracker.NewRegistry(0, 0)))
+	t.Cleanup(srv.Close)
+	client, err := tracker.NewClient(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Announce(context.Background(), tracker.Announce{
+		RootHash: rootHash, Addr: addr,
+		Event: tracker.EventStarted, Complete: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return srv.URL
+}
+
+func TestDiscoverFromTrackersMergesAllTrackers(t *testing.T) {
+	root := strings.Repeat("ab", 32)
+	// Peer A only on tracker 1, peer B only on tracker 2, peer C
+	// on both: the merged answer is A, B, C exactly once each.
+	tr1 := announceTo(t, root, "127.0.0.1:7001")
+	announceMore(t, tr1, root, "127.0.0.1:7003")
+	tr2 := announceTo(t, root, "127.0.0.1:7002")
+	announceMore(t, tr2, root, "127.0.0.1:7003")
+
+	var out bytes.Buffer
+	peers, err := discoverFromTrackers(&out, []string{tr1, tr2, tr1 + "/"}, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(peers)
+	want := []string{"127.0.0.1:7001", "127.0.0.1:7002", "127.0.0.1:7003"}
+	if !reflect.DeepEqual(peers, want) {
+		t.Fatalf("peers = %v, want %v", peers, want)
+	}
+}
+
+func announceMore(t *testing.T, trackerURL, rootHash, addr string) {
+	t.Helper()
+	client, err := tracker.NewClient(trackerURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Announce(context.Background(), tracker.Announce{
+		RootHash: rootHash, Addr: addr,
+		Event: tracker.EventStarted, Complete: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDiscoverFromTrackersToleratesOneDeadTracker(t *testing.T) {
+	root := strings.Repeat("cd", 32)
+	live := announceTo(t, root, "127.0.0.1:7001")
+	var out bytes.Buffer
+	peers, err := discoverFromTrackers(&out,
+		[]string{"http://127.0.0.1:1", live}, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(peers, []string{"127.0.0.1:7001"}) {
+		t.Fatalf("peers = %v", peers)
+	}
+	if !strings.Contains(out.String(), "127.0.0.1:1") ||
+		!strings.Contains(out.String(), "continuing with the others") {
+		t.Fatalf("dead tracker not reported: %q", out.String())
+	}
+}
+
+func TestDiscoverFromTrackersAllFail(t *testing.T) {
+	root := strings.Repeat("ef", 32)
+	var out bytes.Buffer
+	_, err := discoverFromTrackers(&out,
+		[]string{"http://127.0.0.1:1", "not a url"}, root)
+	if err == nil {
+		t.Fatal("all-dead trackers accepted")
+	}
+	for _, want := range []string{"all 2 tracker(s) failed", "127.0.0.1:1", "not a url"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q missing %q", err, want)
+		}
 	}
 }

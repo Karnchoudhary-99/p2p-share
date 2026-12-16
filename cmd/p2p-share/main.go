@@ -851,7 +851,7 @@ func cmdGet(args []string, out io.Writer) error {
 		}
 	}
 	if !held && !peersDiscovered && len(trackers) > 0 {
-		discovered, err := discoverFromTrackers(trackers, m.RootHash)
+		discovered, err := discoverFromTrackers(out, trackers, m.RootHash)
 		if err != nil {
 			if len(peers) == 0 && len(webSeeds) == 0 {
 				return err
@@ -1177,7 +1177,7 @@ func resolveMagnetManifest(out io.Writer, link *magnet.Link, peers, trackers, dh
 	var discovered []string
 	if len(peers) == 0 && len(trackers) > 0 {
 		var err error
-		discovered, err = discoverFromTrackers(trackers, link.RootHash)
+		discovered, err = discoverFromTrackers(out, trackers, link.RootHash)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1247,20 +1247,6 @@ func discoverFromDHT(out io.Writer, bootstraps []string, knownPath, rootHash str
 	peers, err := node.LookupPeers(ctx, root)
 	saveKnownNodes(out, node, knownPath)
 	return peers, err
-}
-
-// discoverFromTrackers tries each tracker in order until one
-// answers; a dead tracker must not hide a live one later in a link.
-func discoverFromTrackers(trackers []string, rootHash string) ([]string, error) {
-	var lastErr error
-	for _, tr := range trackers {
-		peers, err := discoverPeers(tr, rootHash)
-		if err == nil {
-			return peers, nil
-		}
-		lastErr = err
-	}
-	return nil, lastErr
 }
 
 // discoverPeers asks a tracker which peers serve rootHash. The

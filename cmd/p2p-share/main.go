@@ -225,7 +225,8 @@ func cmdSeed(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("seed", flag.ContinueOnError)
 	addr := fs.String("addr", ":6881", "listen address")
 	dir := fs.String("dir", "", "piece store directory (default .p2p-share/<root>)")
-	trackerURL := fs.String("tracker", "", "tracker base URL to announce to, e.g. http://127.0.0.1:6969")
+	var trackerURLs repeatFlag
+	fs.Var(&trackerURLs, "tracker", "tracker base URL to announce to, e.g. http://127.0.0.1:6969 (repeatable; announces to all)")
 	announce := fs.String("announce", "", "host:port peers should dial (default: listen address, loopback if wildcard)")
 	var dhtBoot repeatFlag
 	fs.Var(&dhtBoot, "dht", "DHT bootstrap node host:port to announce through (repeatable)")
@@ -243,9 +244,15 @@ func cmdSeed(args []string, out io.Writer) error {
 		return err
 	}
 	if fs.NArg() != 2 {
-		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-peer host:port ...] [-tracker url] [-dht host:port ...] [-dht-known file] [-announce host:port] [-no-pex] [-trusted-key hex ...] [-until-ratio n] [-seed-time d] [-dir pieces] <manifest.json> <file|dir>")
+		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-peer host:port ...] [-tracker url ...] [-dht host:port ...] [-dht-known file] [-announce host:port] [-no-pex] [-trusted-key hex ...] [-until-ratio n] [-seed-time d] [-dir pieces] <manifest.json> <file|dir>")
 	}
 	if err := goalFlags.check(); err != nil {
+		return err
+	}
+	// A typo'd tracker fails before the import and listen, not
+	// after seeding has started announcing nowhere.
+	trackers, err := normalizeTrackers(trackerURLs)
+	if err != nil {
 		return err
 	}
 	node, err := openNode(fs.Arg(0), *dir)
@@ -295,13 +302,9 @@ func cmdSeed(args []string, out io.Writer) error {
 		go connectSeedPeer(ctx, serveCtx, out, node, peerAddr)
 	}
 	finishAnnounce := func() {}
-	if *trackerURL != "" || len(dhtBoot) > 0 || *dhtKnown != "" {
-		if *trackerURL != "" {
-			client, err := tracker.NewClient(*trackerURL)
-			if err != nil {
-				return err
-			}
-			finishAnnounce = startAnnouncing(ctx, out, client, m.RootHash, announceAddr)
+	if len(trackers) > 0 || len(dhtBoot) > 0 || *dhtKnown != "" {
+		if len(trackers) > 0 {
+			finishAnnounce = startAnnouncingAll(ctx, out, trackers, m.RootHash, announceAddr)
 		}
 		if len(dhtBoot) > 0 || *dhtKnown != "" {
 			_, portStr, err := net.SplitHostPort(announceAddr)

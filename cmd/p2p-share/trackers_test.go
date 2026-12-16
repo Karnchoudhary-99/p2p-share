@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"net/http/httptest"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
 	"testing"
 
+	"github.com/Karnchoudhary-99/p2p-share/internal/manifest"
 	"github.com/Karnchoudhary-99/p2p-share/internal/tracker"
 )
 
@@ -183,5 +185,61 @@ func TestStartAnnouncingAllAnnouncesAndWithdrawsEverywhere(t *testing.T) {
 		if len(peers) != 0 {
 			t.Fatalf("tracker %s still lists %v after withdraw", u, peers)
 		}
+	}
+}
+
+// seed -tracker is repeatable: it announces to every tracker,
+// a dead one does not block the rest, and stopping withdraws
+// from all of them.
+func TestSeedAnnouncesToEveryTracker(t *testing.T) {
+	dir, src, man, _ := seedGoalFixture(t)
+	m, err := manifest.Load(man)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var urls []string
+	for i := 0; i < 2; i++ {
+		srv := httptest.NewServer(tracker.Handler(tracker.NewRegistry(0, 0)))
+		t.Cleanup(srv.Close)
+		urls = append(urls, srv.URL)
+	}
+	out := &syncBuffer{}
+	done := runAsync([]string{"seed", "-addr", "127.0.0.1:0",
+		"-tracker", urls[0], "-tracker", "http://127.0.0.1:1",
+		"-tracker", urls[1] + "/", "-tracker", urls[0],
+		"-seed-time", "1500ms",
+		"-dir", filepath.Join(dir, "pieces"), man, src}, out)
+	waitForOutput(t, out, "announced to tracker "+urls[1])
+	for _, u := range urls {
+		peers, err := discoverPeers(u, m.RootHash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(peers) != 1 {
+			t.Fatalf("tracker %s peers = %v, want the seeder", u, peers)
+		}
+	}
+	waitDone(t, done, out)
+	if !strings.Contains(out.String(), "127.0.0.1:1") {
+		t.Fatalf("dead tracker not named:\n%s", out.String())
+	}
+	for _, u := range urls {
+		peers, err := discoverPeers(u, m.RootHash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(peers) != 0 {
+			t.Fatalf("tracker %s still lists %v after seed stopped", u, peers)
+		}
+	}
+}
+
+func TestSeedRejectsBadTrackerFast(t *testing.T) {
+	dir, src, man, _ := seedGoalFixture(t)
+	var out bytes.Buffer
+	err := run([]string{"seed", "-tracker", "127.0.0.1:6969",
+		"-dir", filepath.Join(dir, "pieces"), man, src}, &out)
+	if err == nil || !strings.Contains(err.Error(), "-tracker") {
+		t.Fatalf("seed with bad tracker: err = %v", err)
 	}
 }

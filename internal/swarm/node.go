@@ -124,6 +124,11 @@ type Node struct {
 	// limits.go). It has its own mutex: reservations happen on
 	// the accept path, before a connection joins peers.
 	inbound *connLimiter
+
+	// blocked is the operator's IP blocklist guard (see
+	// blocklist.go), checked before the handshake in both
+	// directions.
+	blocked blockGuard
 }
 
 // connState is the Node's view of one live connection for choking
@@ -298,7 +303,14 @@ type Stats struct {
 	MaxInbound         int
 	MaxInboundPerIP    int
 	InboundRefused     int64
-	Peers              []PeerStats
+	// BlocklistEntries is how many entries the configured IP
+	// blocklist carries (0 = none configured);
+	// BlockedInbound/BlockedOutbound count connections and dials
+	// it has refused over the node's lifetime.
+	BlocklistEntries int64
+	BlockedInbound   int64
+	BlockedOutbound  int64
+	Peers            []PeerStats
 }
 
 // Stats snapshots transfer totals and per-peer state.
@@ -309,6 +321,7 @@ func (n *Node) Stats() Stats {
 	upRate, upWaits, upWait := n.upLimit.snapshot()
 	downRate, downWaits, downWait := n.downLimit.snapshot()
 	inboundLive, inboundLimits, inboundRefused := n.inbound.snapshot()
+	blockEntries, blockedIn, blockedOut := n.blocked.snapshot()
 	s := Stats{Uploaded: n.totalUp, Downloaded: n.totalDown,
 		UploadLimit: upRate, DownloadLimit: downRate,
 		ThrottleWaits:        upWaits + downWaits,
@@ -331,7 +344,10 @@ func (n *Node) Stats() Stats {
 		InboundConnections:   inboundLive,
 		MaxInbound:           inboundLimits.MaxInbound,
 		MaxInboundPerIP:      inboundLimits.MaxInboundPerIP,
-		InboundRefused:       inboundRefused}
+		InboundRefused:       inboundRefused,
+		BlocklistEntries:     blockEntries,
+		BlockedInbound:       blockedIn,
+		BlockedOutbound:      blockedOut}
 	for c, st := range n.peers {
 		s.Peers = append(s.Peers, PeerStats{
 			Addr:       c.RemoteAddr().String(),

@@ -241,5 +241,6 @@ func seedAfterDownload(ctx, serveCtx context.Context, out io.Writer, node *swarm
 			humanBytes(s.Uploaded), ratioSuffix(goal, s.Uploaded), humanBytes(s.Downloaded))
 	}
 	reportInboundRefused(out, s)
+	reportBlocked(out, s)
 	return nil
 }

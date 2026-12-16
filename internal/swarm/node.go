@@ -124,6 +124,11 @@ type Node struct {
 	// limits.go). It has its own mutex: reservations happen on
 	// the accept path, before a connection joins peers.
 	inbound *connLimiter
+
+	// blocked is the operator's IP blocklist guard (see
+	// blocklist.go), checked before the handshake in both
+	// directions.
+	blocked blockGuard
 }
 
 // connState is the Node's view of one live connection for choking
@@ -298,7 +303,14 @@ type Stats struct {
 	MaxInbound         int
 	MaxInboundPerIP    int
 	InboundRefused     int64
-	Peers              []PeerStats
+	// BlocklistEntries is how many entries the configured IP
+	// blocklist carries (0 = none configured);
+	// BlockedInbound/BlockedOutbound count connections and dials
+	// it has refused over the node's lifetime.
+	BlocklistEntries int64
+	BlockedInbound   int64
+	BlockedOutbound  int64
+	Peers            []PeerStats
 }
 
 // Stats snapshots transfer totals and per-peer state.
@@ -309,6 +321,7 @@ func (n *Node) Stats() Stats {
 	upRate, upWaits, upWait := n.upLimit.snapshot()
 	downRate, downWaits, downWait := n.downLimit.snapshot()
 	inboundLive, inboundLimits, inboundRefused := n.inbound.snapshot()
+	blockEntries, blockedIn, blockedOut := n.blocked.snapshot()
 	s := Stats{Uploaded: n.totalUp, Downloaded: n.totalDown,
 		UploadLimit: upRate, DownloadLimit: downRate,
 		ThrottleWaits:        upWaits + downWaits,
@@ -331,7 +344,10 @@ func (n *Node) Stats() Stats {
 		InboundConnections:   inboundLive,
 		MaxInbound:           inboundLimits.MaxInbound,
 		MaxInboundPerIP:      inboundLimits.MaxInboundPerIP,
-		InboundRefused:       inboundRefused}
+		InboundRefused:       inboundRefused,
+		BlocklistEntries:     blockEntries,
+		BlockedInbound:       blockedIn,
+		BlockedOutbound:      blockedOut}
 	for c, st := range n.peers {
 		s.Peers = append(s.Peers, PeerStats{
 			Addr:       c.RemoteAddr().String(),
@@ -633,7 +649,15 @@ func (n *Node) Serve(ctx context.Context, ln net.Listener) error {
 // that connects and stays silent still occupies (and is bounded
 // by) the caps; a connection over the cap is closed unhandshaken
 // and HandleConn returns ErrTooManyInboundConnections.
+//
+// A blocklisted remote address is refused even earlier — before
+// the slot reservation, so blocked arrivals cannot crowd honest
+// peers out of the caps — and HandleConn returns ErrPeerBlocked.
 func (n *Node) HandleConn(ctx context.Context, raw net.Conn) error {
+	if n.blocked.refuseInbound(raw.RemoteAddr()) {
+		raw.Close()
+		return ErrPeerBlocked
+	}
 	release, ok := n.inbound.reserve(raw.RemoteAddr())
 	if !ok {
 		raw.Close()
@@ -657,10 +681,19 @@ func (n *Node) HandleConn(ctx context.Context, raw net.Conn) error {
 // swarm. A downloading node should use Download instead, which
 // also schedules piece requests.
 func (n *Node) Connect(ctx context.Context, addr string) error {
+	// A blocklisted peer is never dialled (IP literal) and never
+	// handshaken (hostname that resolved into a blocked network).
+	if n.blocked.refuseOutboundHostPort(addr) {
+		return fmt.Errorf("connect %s: %w", addr, ErrPeerBlocked)
+	}
 	dialer := net.Dialer{Timeout: HandshakeTimeout}
 	raw, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return err
+	}
+	if n.blocked.refuseOutboundAddr(raw.RemoteAddr()) {
+		raw.Close()
+		return fmt.Errorf("connect %s: %w", addr, ErrPeerBlocked)
 	}
 	c, err := peer.ExchangeHandshake(raw, n.root, n.id, HandshakeTimeout)
 	if err != nil {

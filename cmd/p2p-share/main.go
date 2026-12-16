@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Karnchoudhary-99/p2p-share/internal/blocklist"
 	"github.com/Karnchoudhary-99/p2p-share/internal/dht"
 	"github.com/Karnchoudhary-99/p2p-share/internal/magnet"
 	"github.com/Karnchoudhary-99/p2p-share/internal/manifest"
@@ -241,11 +242,12 @@ func cmdSeed(args []string, out io.Writer) error {
 	fs.Var(&trustedKeys, "trusted-key", "publisher public key (hex) the manifest must be signed by (repeatable)")
 	goalFlags := registerSeedGoalFlags(fs)
 	connLimits := registerConnLimitFlags(fs)
+	blocked := registerBlocklistFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 2 {
-		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-peer host:port ...] [-tracker url ...] [-dht host:port ...] [-dht-known file] [-announce host:port] [-no-pex] [-trusted-key hex ...] [-until-ratio n] [-seed-time d] [-max-inbound n] [-max-inbound-per-ip n] [-dir pieces] <manifest.json> <file|dir>")
+		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-peer host:port ...] [-tracker url ...] [-dht host:port ...] [-dht-known file] [-announce host:port] [-no-pex] [-trusted-key hex ...] [-until-ratio n] [-seed-time d] [-max-inbound n] [-max-inbound-per-ip n] [-blocklist file] [-dir pieces] <manifest.json> <file|dir>")
 	}
 	if err := goalFlags.check(); err != nil {
 		return err
@@ -259,6 +261,9 @@ func cmdSeed(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if err := blocked.load(); err != nil {
+		return err
+	}
 	node, err := openNode(fs.Arg(0), *dir)
 	if err != nil {
 		return err
@@ -270,6 +275,7 @@ func cmdSeed(args []string, out io.Writer) error {
 		return err
 	}
 	connLimits.apply(out, node)
+	blocked.apply(out, node)
 	if err := node.Store().ImportPath(fs.Arg(1)); err != nil {
 		return err
 	}
@@ -380,6 +386,7 @@ func cmdSeed(args []string, out io.Writer) error {
 			s.PeerExchangeLearned, s.KnownPeers)
 	}
 	reportInboundRefused(out, s)
+	reportBlocked(out, s)
 	return nil
 }
 
@@ -396,6 +403,12 @@ func cmdSeed(args []string, out io.Writer) error {
 func connectSeedPeer(retryCtx, connCtx context.Context, out io.Writer, node *swarm.Node, addr string) {
 	for {
 		err := node.Connect(connCtx, addr)
+		if errors.Is(err, swarm.ErrPeerBlocked) {
+			// Retrying cannot help: the operator's own list
+			// refuses this peer. Say so once and stop.
+			fmt.Fprintf(out, "peer %s is blocklisted; not connecting\n", addr)
+			return
+		}
 		if retryCtx.Err() != nil {
 			return
 		}
@@ -766,11 +779,12 @@ func cmdGet(args []string, out io.Writer) error {
 	seedAfter := fs.Bool("seed-after", false, "keep seeding after the download completes, until -until-ratio/-seed-time or Ctrl-C (listens on -listen, default :6881)")
 	goalFlags := registerSeedGoalFlags(fs)
 	connLimits := registerConnLimitFlags(fs)
+	blocked := registerBlocklistFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url ...] [-dht host:port ...] [-dht-known file] [-webseed url ...] [-only path ...] [-sequential] [-listen host:port] [-no-pex] [-max-peers n] [-trusted-key hex ...] [-seed-after [-until-ratio n] [-seed-time d]] [-max-inbound n] [-max-inbound-per-ip n] [-o out] [-dir pieces] <manifest.json|magnet-link>")
+		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url ...] [-dht host:port ...] [-dht-known file] [-webseed url ...] [-only path ...] [-sequential] [-listen host:port] [-no-pex] [-max-peers n] [-trusted-key hex ...] [-seed-after [-until-ratio n] [-seed-time d]] [-max-inbound n] [-max-inbound-per-ip n] [-blocklist file] [-o out] [-dir pieces] <manifest.json|magnet-link>")
 	}
 	if *maxPeers < 0 {
 		return fmt.Errorf("-max-peers must not be negative")
@@ -796,6 +810,11 @@ func cmdGet(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	// Loaded before the magnet bootstrap too: fetching the
+	// manifest must honour the list exactly like the download.
+	if err := blocked.load(); err != nil {
+		return err
+	}
 	peersDiscovered := false
 	var node *swarm.Node
 	if magnet.IsMagnet(fs.Arg(0)) {
@@ -811,7 +830,7 @@ func cmdGet(args []string, out io.Writer) error {
 			// any -trusted-key flags, never instead of them.
 			trustedKeys = mergePeers(trustedKeys, []string{link.TrustedKey})
 		}
-		m, discovered, err := resolveMagnetManifest(out, link, peers, trackers, dhtBoot, *dhtKnown, *dir, trustedKeys)
+		m, discovered, err := resolveMagnetManifest(out, link, peers, trackers, dhtBoot, *dhtKnown, *dir, trustedKeys, blocked.list)
 		if err != nil {
 			return err
 		}
@@ -834,6 +853,7 @@ func cmdGet(args []string, out io.Writer) error {
 	// The caps guard the -listen socket while downloading and
 	// keep guarding it through -seed-after: same node, same caps.
 	connLimits.apply(out, node)
+	blocked.apply(out, node)
 	node.ConfigurePeerExchange(!*noPEX)
 	m := node.Manifest()
 	if err := enforceTrusted(out, m, trustedKeys); err != nil {
@@ -966,6 +986,9 @@ func cmdGet(args []string, out io.Writer) error {
 		})
 		fmt.Fprintln(out)
 		if err != nil {
+			// A download that failed because every peer was
+			// blocklisted should say so, not just fail.
+			reportBlocked(out, node.Stats())
 			return err
 		}
 		s := node.Stats()
@@ -1006,6 +1029,7 @@ func cmdGet(args []string, out io.Writer) error {
 				s.PartialSaveFailures)
 		}
 		reportInboundRefused(out, s)
+		reportBlocked(out, s)
 	}
 	contentBytes := m.Size
 	if sel != nil {
@@ -1180,7 +1204,7 @@ func clampInterval(seconds int) time.Duration {
 // is verified against the link's root hash inside FetchManifest, so
 // no peer can substitute different content. It also returns any
 // tracker-discovered peers so the download can reuse them.
-func resolveMagnetManifest(out io.Writer, link *magnet.Link, peers, trackers, dhtBoot []string, dhtKnown, dir string, trusted []string) (*manifest.Manifest, []string, error) {
+func resolveMagnetManifest(out io.Writer, link *magnet.Link, peers, trackers, dhtBoot []string, dhtKnown, dir string, trusted []string, blocked *blocklist.List) (*manifest.Manifest, []string, error) {
 	storeDir := dir
 	if storeDir == "" {
 		storeDir = filepath.Join(".p2p-share", link.RootHash[:12])
@@ -1219,7 +1243,7 @@ func resolveMagnetManifest(out io.Writer, link *magnet.Link, peers, trackers, dh
 	fmt.Fprintf(out, "fetching manifest for root %s from %d peer(s)\n", link.RootHash, len(peers))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	m, err := swarm.FetchManifest(ctx, link.RootHash, peers, swarm.DefaultMetadataTimeout)
+	m, err := swarm.FetchManifestWithBlocklist(ctx, link.RootHash, peers, swarm.DefaultMetadataTimeout, blocked)
 	if err != nil {
 		return nil, nil, err
 	}

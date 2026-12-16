@@ -75,6 +75,9 @@ missing until each peer can reassemble and verify the whole file.
 - [x] Inbound connection limits: total and per-IP caps enforced
       before the handshake, so a silent-socket flood cannot crowd
       out honest leechers (spec: [docs/connection-limits.md](docs/connection-limits.md))
+- [x] IP blocklist: `-blocklist file` of addresses, networks and
+      ranges (with `!` allow exceptions) refused before the
+      handshake in both directions (spec: [docs/blocklist.md](docs/blocklist.md))
 - [ ] Self-review checklist + public flip
 
 ## Design notes
@@ -224,6 +227,15 @@ missing until each peer can reassemble and verify the whole file.
   than queued. `-max-inbound`/`-max-inbound-per-ip` on `seed` and
   `get` tune or disable (`-1`) the caps; outbound dials are never
   counted, and refusals are reported in the run summary.
+- Some addresses are never worth a connection
+  ([docs/blocklist.md](docs/blocklist.md)): `-blocklist file` on
+  `seed`/`get` lists IPs, networks and ranges to refuse — with
+  `!addr` allow exceptions inside a blocked network — enforced
+  before the handshake inbound (without consuming a connection-cap
+  slot) and outbound (a blocked literal is never dialled; a
+  hostname resolving into a blocked network is closed before the
+  handshake), magnet manifest fetch included. A malformed list
+  fails startup naming the line, and summaries count refusals.
 - The wire protocol ([docs/protocol.md](docs/protocol.md)) pins each
   connection to one manifest root hash in the handshake, frames every
   message with a length prefix (zero length = keep-alive), caps
@@ -297,6 +309,7 @@ bash examples/demo-signed.sh
 bash examples/demo-seed-goals.sh
 bash examples/demo-multi-tracker.sh
 bash examples/demo-connection-limits.sh
+bash examples/demo-blocklist.sh
 
 # Or fetch in order, start of the file first (preview/streaming):
 go run ./cmd/p2p-share get -peer 127.0.0.1:6881 -sequential -o hello-copy.txt examples/hello.manifest.json
@@ -313,6 +326,10 @@ go run ./cmd/p2p-share get -peer 127.0.0.1:6881 -seed-after -until-ratio 1 -o he
 
 # Bound who can connect to your seeder (defaults: 100 total, 20 per IP):
 go run ./cmd/p2p-share seed -max-inbound 10 -max-inbound-per-ip 3 examples/hello.manifest.json examples/hello.txt
+
+# Refuse whole addresses/networks in both directions (!addr = exception):
+go run ./cmd/p2p-share seed -blocklist blocked.txt examples/hello.manifest.json examples/hello.txt
+go run ./cmd/p2p-share get -blocklist blocked.txt -peer 127.0.0.1:6881 -o hello-copy.txt examples/hello.manifest.json
 
 # Deep-check the local piece store; -repair removes proven-bad files:
 go run ./cmd/p2p-share check examples/hello.manifest.json

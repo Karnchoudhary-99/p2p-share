@@ -71,15 +71,21 @@ func cmdManifest(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("manifest", flag.ContinueOnError)
 	pieceSize := fs.Int64("piece-size", manifest.DefaultPieceSize, "piece size in bytes")
 	output := fs.String("o", "", "output manifest path (default <file>.manifest.json)")
+	signKey := fs.String("sign-key", "", "publisher private key file: sign the manifest at creation")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: p2p-share manifest [-piece-size N] [-o out] <file|dir>")
+		return fmt.Errorf("usage: p2p-share manifest [-piece-size N] [-o out] [-sign-key keyfile] <file|dir>")
 	}
 	m, err := manifest.BuildPath(fs.Arg(0), *pieceSize)
 	if err != nil {
 		return err
+	}
+	if *signKey != "" {
+		if err := signWithKeyFile(m, *signKey); err != nil {
+			return err
+		}
 	}
 	dest := *output
 	if dest == "" {
@@ -94,6 +100,9 @@ func cmdManifest(args []string, out io.Writer) error {
 	} else {
 		fmt.Fprintf(out, "%s: %d bytes, %d pieces of %d, root %s\nmanifest written to %s\n",
 			m.Name, m.Size, len(m.Pieces), m.PieceSize, m.RootHash, dest)
+	}
+	if m.IsSigned() {
+		fmt.Fprintf(out, "signer: %s\nfingerprint: %s\n", m.SignerPublicKey(), m.SignerFingerprint())
 	}
 	if link, err := magnet.FromManifest(m, nil, nil); err == nil {
 		fmt.Fprintf(out, "magnet: %s\n", link)
@@ -141,6 +150,12 @@ func cmdShow(args []string, out io.Writer) error {
 	}
 	fmt.Fprintf(out, "name: %s\nsize: %d\npiece_size: %d\npieces: %d\nroot_hash: %s\n",
 		m.Name, m.Size, m.PieceSize, len(m.Pieces), m.RootHash)
+	if m.IsSigned() {
+		fmt.Fprintf(out, "signature: ed25519, verified\nsigner: %s\nfingerprint: %s\n",
+			m.SignerPublicKey(), m.SignerFingerprint())
+	} else {
+		fmt.Fprintf(out, "signature: none (unsigned)\n")
+	}
 	if link, err := magnet.FromManifest(m, nil, nil); err == nil {
 		fmt.Fprintf(out, "magnet: %s\n", link)
 	}

@@ -23,9 +23,19 @@ func startBlockPeer(t *testing.T, m *manifest.Manifest, data []byte,
 	announceDelay time.Duration,
 	answer func(c *peer.Conn, r peer.BlockRequest, block []byte) error) *blockPeer {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	return startBlockPeerOn(t, "127.0.0.1:0", m, data, announceDelay, answer)
+}
+
+// startBlockPeerOn is startBlockPeer bound to a specific listen
+// address (see fakePeerOn for why), skipping when it cannot be
+// bound.
+func startBlockPeerOn(t *testing.T, listen string, m *manifest.Manifest, data []byte,
+	announceDelay time.Duration,
+	answer func(c *peer.Conn, r peer.BlockRequest, block []byte) error) *blockPeer {
+	t.Helper()
+	ln, err := net.Listen("tcp", listen)
 	if err != nil {
-		t.Fatal(err)
+		t.Skipf("cannot listen on %s: %v", listen, err)
 	}
 	t.Cleanup(func() { ln.Close() })
 	bp := &blockPeer{addr: ln.Addr().String(), requests: make(chan peer.BlockRequest, 4096)}
@@ -188,7 +198,9 @@ func TestCorruptBlockSoleContributorDropped(t *testing.T) {
 	m, src := fixtureManifest(t, data, 65536)
 	leecher := fixtureNode(t, m, src, func(int) bool { return false })
 
-	corrupt := startBlockPeer(t, m, data, 0,
+	// The corrupt peer sits on 127.0.0.2 so its ban does not
+	// refuse the honest peer's dial from the same address.
+	corrupt := startBlockPeerOn(t, "127.0.0.2:0", m, data, 0,
 		func(c *peer.Conn, r peer.BlockRequest, block []byte) error {
 			if r.Begin == 0 {
 				bad := append([]byte(nil), block...)
@@ -208,6 +220,11 @@ func TestCorruptBlockSoleContributorDropped(t *testing.T) {
 	assembleAndCheck(t, leecher, data)
 	if got := leecher.Stats().BlocksReceived; got <= 4 {
 		t.Errorf("BlocksReceived = %d, want the corrupt assembly plus re-fetch (>4)", got)
+	}
+	// The sole contributor is provably corrupt, so it is banned,
+	// not merely dropped.
+	if active, banned, _, _ := leecher.bans.snapshot(time.Now()); active != 1 || banned != 1 {
+		t.Errorf("bans active=%d imposed=%d, want 1/1", active, banned)
 	}
 }
 

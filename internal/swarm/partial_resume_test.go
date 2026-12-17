@@ -147,6 +147,11 @@ func TestResumedCorruptBlocksNotBlamedOnPeer(t *testing.T) {
 	if got := leecher.Store().PartialIndexes(); len(got) != 0 {
 		t.Errorf("corrupt partial left behind: %v", got)
 	}
+	// Unattributable corruption bans nobody: the bad block may
+	// have come from disk, not from this run's peer.
+	if active, banned, _, _ := leecher.bans.snapshot(time.Now()); active != 0 || banned != 0 {
+		t.Errorf("resumed corruption banned a peer: active=%d imposed=%d", active, banned)
+	}
 }
 
 func TestNoPartialResumeIgnoresSavedBlocks(t *testing.T) {

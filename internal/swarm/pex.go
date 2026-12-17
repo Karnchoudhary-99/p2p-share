@@ -107,6 +107,9 @@ func (n *Node) knownPeersLocked(exclude string) []string {
 		if addr == exclude || addr == n.advertiseAddr {
 			continue
 		}
+		if n.bans.isBannedHostPort(addr, time.Now()) {
+			continue
+		}
 		entries = append(entries, entry{addr, seen})
 	}
 	sort.Slice(entries, func(i, j int) bool {
@@ -176,6 +179,11 @@ func (n *Node) learnPeers(addrs []string, source *peer.Conn) []string {
 	for _, addr := range addrs {
 		normalised, err := peer.NormalizePeerAddr(addr)
 		if err != nil || normalised == n.advertiseAddr {
+			continue
+		}
+		// A banned address is not learned, gossiped or dialled:
+		// re-gossip must not launder a corrupt sender back in.
+		if n.bans.isBannedHostPort(normalised, now) {
 			continue
 		}
 		if _, known := n.knownPeers[normalised]; !known {

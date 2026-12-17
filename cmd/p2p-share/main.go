@@ -243,16 +243,20 @@ func cmdSeed(args []string, out io.Writer) error {
 	goalFlags := registerSeedGoalFlags(fs)
 	connLimits := registerConnLimitFlags(fs)
 	blocked := registerBlocklistFlag(fs)
+	bans := registerBanFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 2 {
-		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-peer host:port ...] [-tracker url ...] [-dht host:port ...] [-dht-known file] [-announce host:port] [-no-pex] [-trusted-key hex ...] [-until-ratio n] [-seed-time d] [-max-inbound n] [-max-inbound-per-ip n] [-blocklist file] [-dir pieces] <manifest.json> <file|dir>")
+		return fmt.Errorf("usage: p2p-share seed [-addr host:port] [-peer host:port ...] [-tracker url ...] [-dht host:port ...] [-dht-known file] [-announce host:port] [-no-pex] [-trusted-key hex ...] [-until-ratio n] [-seed-time d] [-max-inbound n] [-max-inbound-per-ip n] [-blocklist file] [-ban-corrupt d] [-dir pieces] <manifest.json> <file|dir>")
 	}
 	if err := goalFlags.check(); err != nil {
 		return err
 	}
 	if err := connLimits.check(); err != nil {
+		return err
+	}
+	if err := bans.check(); err != nil {
 		return err
 	}
 	// A typo'd tracker fails before the import and listen, not
@@ -276,6 +280,7 @@ func cmdSeed(args []string, out io.Writer) error {
 	}
 	connLimits.apply(out, node)
 	blocked.apply(out, node)
+	bans.apply(out, node)
 	if err := node.Store().ImportPath(fs.Arg(1)); err != nil {
 		return err
 	}
@@ -387,6 +392,7 @@ func cmdSeed(args []string, out io.Writer) error {
 	}
 	reportInboundRefused(out, s)
 	reportBlocked(out, s)
+	reportBans(out, s)
 	return nil
 }
 
@@ -407,6 +413,16 @@ func connectSeedPeer(retryCtx, connCtx context.Context, out io.Writer, node *swa
 			// Retrying cannot help: the operator's own list
 			// refuses this peer. Say so once and stop.
 			fmt.Fprintf(out, "peer %s is blocklisted; not connecting\n", addr)
+			return
+		}
+		if errors.Is(err, swarm.ErrPeerBanned) || node.IsBanned(addr) {
+			// The peer was caught sending corrupt data (possibly
+			// on the connection that just ended) and is banned:
+			// retrying would only be refused, and spam the log
+			// every 5s until the ban expires. Say so once and
+			// stop; a restart, or the ban expiring and a fresh
+			// seed run, is the way back.
+			fmt.Fprintf(out, "peer %s is banned for sending corrupt data; not connecting\n", addr)
 			return
 		}
 		if retryCtx.Err() != nil {
@@ -780,11 +796,12 @@ func cmdGet(args []string, out io.Writer) error {
 	goalFlags := registerSeedGoalFlags(fs)
 	connLimits := registerConnLimitFlags(fs)
 	blocked := registerBlocklistFlag(fs)
+	bans := registerBanFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url ...] [-dht host:port ...] [-dht-known file] [-webseed url ...] [-only path ...] [-sequential] [-listen host:port] [-no-pex] [-max-peers n] [-trusted-key hex ...] [-seed-after [-until-ratio n] [-seed-time d]] [-max-inbound n] [-max-inbound-per-ip n] [-blocklist file] [-o out] [-dir pieces] <manifest.json|magnet-link>")
+		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url ...] [-dht host:port ...] [-dht-known file] [-webseed url ...] [-only path ...] [-sequential] [-listen host:port] [-no-pex] [-max-peers n] [-trusted-key hex ...] [-seed-after [-until-ratio n] [-seed-time d]] [-max-inbound n] [-max-inbound-per-ip n] [-blocklist file] [-ban-corrupt d] [-o out] [-dir pieces] <manifest.json|magnet-link>")
 	}
 	if *maxPeers < 0 {
 		return fmt.Errorf("-max-peers must not be negative")
@@ -793,6 +810,9 @@ func cmdGet(args []string, out io.Writer) error {
 		return err
 	}
 	if err := connLimits.check(); err != nil {
+		return err
+	}
+	if err := bans.check(); err != nil {
 		return err
 	}
 	if goalFlags.set() && !*seedAfter {
@@ -854,6 +874,7 @@ func cmdGet(args []string, out io.Writer) error {
 	// keep guarding it through -seed-after: same node, same caps.
 	connLimits.apply(out, node)
 	blocked.apply(out, node)
+	bans.apply(out, node)
 	node.ConfigurePeerExchange(!*noPEX)
 	m := node.Manifest()
 	if err := enforceTrusted(out, m, trustedKeys); err != nil {
@@ -989,6 +1010,7 @@ func cmdGet(args []string, out io.Writer) error {
 			// A download that failed because every peer was
 			// blocklisted should say so, not just fail.
 			reportBlocked(out, node.Stats())
+			reportBans(out, node.Stats())
 			return err
 		}
 		s := node.Stats()
@@ -1030,6 +1052,7 @@ func cmdGet(args []string, out io.Writer) error {
 		}
 		reportInboundRefused(out, s)
 		reportBlocked(out, s)
+		reportBans(out, s)
 	}
 	contentBytes := m.Size
 	if sel != nil {

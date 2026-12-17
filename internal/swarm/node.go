@@ -129,6 +129,11 @@ type Node struct {
 	// blocklist.go), checked before the handshake in both
 	// directions.
 	blocked blockGuard
+
+	// bans is the registry of addresses caught sending corrupt
+	// data (see banlist.go), likewise checked before the
+	// handshake in both directions.
+	bans peerBans
 }
 
 // connState is the Node's view of one live connection for choking
@@ -171,7 +176,8 @@ func New(m *manifest.Manifest, st *store.Store) (*Node, error) {
 		keepAliveInterval: DefaultKeepAliveInterval,
 		choker:            newChoker(ChokeConfig{}),
 		acquired:          make(chan struct{}, 1),
-		inbound:           newConnLimiter(ConnectionLimits{})}, nil
+		inbound:           newConnLimiter(ConnectionLimits{}),
+		bans:              peerBans{duration: DefaultBanDuration}}, nil
 }
 
 // ConfigureChoking replaces the tit-for-tat policy parameters.
@@ -310,7 +316,16 @@ type Stats struct {
 	BlocklistEntries int64
 	BlockedInbound   int64
 	BlockedOutbound  int64
-	Peers            []PeerStats
+	// ActiveBans is how many addresses are banned right now for
+	// sending corrupt data; PeersBanned counts bans imposed
+	// over the node's lifetime, and BannedInbound/
+	// BannedOutbound count connections and dials the bans have
+	// refused (see banlist.go).
+	ActiveBans     int64
+	PeersBanned    int64
+	BannedInbound  int64
+	BannedOutbound int64
+	Peers          []PeerStats
 }
 
 // Stats snapshots transfer totals and per-peer state.
@@ -322,6 +337,7 @@ func (n *Node) Stats() Stats {
 	downRate, downWaits, downWait := n.downLimit.snapshot()
 	inboundLive, inboundLimits, inboundRefused := n.inbound.snapshot()
 	blockEntries, blockedIn, blockedOut := n.blocked.snapshot()
+	activeBans, peersBanned, bannedIn, bannedOut := n.bans.snapshot(now)
 	s := Stats{Uploaded: n.totalUp, Downloaded: n.totalDown,
 		UploadLimit: upRate, DownloadLimit: downRate,
 		ThrottleWaits:        upWaits + downWaits,
@@ -347,7 +363,11 @@ func (n *Node) Stats() Stats {
 		InboundRefused:       inboundRefused,
 		BlocklistEntries:     blockEntries,
 		BlockedInbound:       blockedIn,
-		BlockedOutbound:      blockedOut}
+		BlockedOutbound:      blockedOut,
+		ActiveBans:           activeBans,
+		PeersBanned:          peersBanned,
+		BannedInbound:        bannedIn,
+		BannedOutbound:       bannedOut}
 	for c, st := range n.peers {
 		s.Peers = append(s.Peers, PeerStats{
 			Addr:       c.RemoteAddr().String(),
@@ -658,6 +678,13 @@ func (n *Node) HandleConn(ctx context.Context, raw net.Conn) error {
 		raw.Close()
 		return ErrPeerBlocked
 	}
+	// A banned address is refused at the same point, before the
+	// slot reservation and the handshake: it learns nothing and
+	// crowds nobody out.
+	if n.bans.refuseInbound(raw.RemoteAddr(), time.Now()) {
+		raw.Close()
+		return ErrPeerBanned
+	}
 	release, ok := n.inbound.reserve(raw.RemoteAddr())
 	if !ok {
 		raw.Close()
@@ -686,6 +713,12 @@ func (n *Node) Connect(ctx context.Context, addr string) error {
 	if n.blocked.refuseOutboundHostPort(addr) {
 		return fmt.Errorf("connect %s: %w", addr, ErrPeerBlocked)
 	}
+	// A banned peer is likewise never dialled (IP literal) and
+	// never handshaken (hostname that resolved to the banned
+	// address).
+	if n.bans.refuseOutboundHostPort(addr, time.Now()) {
+		return fmt.Errorf("connect %s: %w", addr, ErrPeerBanned)
+	}
 	dialer := net.Dialer{Timeout: HandshakeTimeout}
 	raw, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
@@ -694,6 +727,10 @@ func (n *Node) Connect(ctx context.Context, addr string) error {
 	if n.blocked.refuseOutboundAddr(raw.RemoteAddr()) {
 		raw.Close()
 		return fmt.Errorf("connect %s: %w", addr, ErrPeerBlocked)
+	}
+	if n.bans.refuseOutboundAddr(raw.RemoteAddr(), time.Now()) {
+		raw.Close()
+		return fmt.Errorf("connect %s: %w", addr, ErrPeerBanned)
 	}
 	c, err := peer.ExchangeHandshake(raw, n.root, n.id, HandshakeTimeout)
 	if err != nil {
@@ -917,7 +954,7 @@ func (n *Node) acceptPiece(ctx context.Context, from *peer.Conn, index int, data
 	// we do next — storing, announcing, and (via the request
 	// pipeline) asking for more.
 	if !n.m.VerifyPiece(index, data) {
-		return fmt.Errorf("reject piece %d from %s: hash mismatch", index, from.RemoteAddr())
+		return n.rejectCorruptPiece(from, index)
 	}
 	if err := n.waitDownload(ctx, len(data)); err != nil {
 		return err

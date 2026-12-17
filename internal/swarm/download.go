@@ -580,6 +580,12 @@ func (d *download) runPeer(ctx context.Context, addr string) error {
 	if n.blocked.refuseOutboundHostPort(addr) {
 		return ErrPeerBlocked
 	}
+	// A banned address is refused the same way, however it was
+	// learned: being re-gossiped does not launder a corrupt
+	// sender back into the download.
+	if n.bans.refuseOutboundHostPort(addr, time.Now()) {
+		return ErrPeerBanned
+	}
 	dialer := net.Dialer{Timeout: HandshakeTimeout}
 	raw, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
@@ -588,6 +594,10 @@ func (d *download) runPeer(ctx context.Context, addr string) error {
 	if n.blocked.refuseOutboundAddr(raw.RemoteAddr()) {
 		raw.Close()
 		return ErrPeerBlocked
+	}
+	if n.bans.refuseOutboundAddr(raw.RemoteAddr(), time.Now()) {
+		raw.Close()
+		return ErrPeerBanned
 	}
 	c, err := peer.ExchangeHandshake(raw, n.root, n.id, HandshakeTimeout)
 	if err != nil {
@@ -763,25 +773,27 @@ func (d *download) handle(ctx context.Context, p *dlPeer, msg *peer.Message) err
 			return err
 		}
 		had := n.st.Has(index)
+		// Verify before pacing, as in acceptPiece: corrupt
+		// bytes earn a ban, not download budget. A duplicate
+		// copy is verified too — a corrupt duplicate is the
+		// same proof as a corrupt first copy — but skips the
+		// wait, since it changes nothing and must not delay
+		// completion. The wait paces storing/announcing and,
+		// through the pipeline refill that follows, asking
+		// for more.
+		if !n.m.VerifyPiece(index, data) {
+			return n.rejectCorruptPiece(p.conn, index)
+		}
 		if !had {
-			// Verify before pacing, as in acceptPiece: corrupt
-			// bytes earn a disconnect, not download budget. The
-			// wait then paces storing/announcing and, through
-			// the pipeline refill that follows, asking for more.
-			// A duplicate copy skips the wait — it changes
-			// nothing and must not delay completion.
-			if !n.m.VerifyPiece(index, data) {
-				return fmt.Errorf("reject piece %d from %s: hash mismatch", index, p.conn.RemoteAddr())
-			}
 			if err := n.waitDownload(ctx, len(data)); err != nil {
 				return err
 			}
 		}
 		if err := n.st.Put(index, data); err != nil {
-			// Corrupt or out-of-manifest piece: never stored, and
-			// the sender is dropped — it does not hold what it
-			// claims, or is not speaking for this manifest.
-			return fmt.Errorf("reject piece %d from %s: %w", index, p.conn.RemoteAddr(), err)
+			// The piece verified, so this is our store failing,
+			// not the sender's fault: drop the connection (the
+			// download cannot proceed on it) but never ban.
+			return fmt.Errorf("store piece %d from %s: %w", index, p.conn.RemoteAddr(), err)
 		}
 		n.recordDownload(p.conn, len(data))
 		losers := d.settlePiece(index, p)

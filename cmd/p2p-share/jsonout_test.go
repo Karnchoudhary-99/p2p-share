@@ -271,3 +271,41 @@ func TestSignJSON(t *testing.T) {
 		t.Fatalf("summary %+v", sum)
 	}
 }
+
+// Every -json command honours the one-document contract: stdout
+// parses as a single JSON object with no human text around it.
+func TestJSONOutputContract(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "file.bin")
+	os.WriteFile(src, bytes.Repeat([]byte("j"), 100), 0o644)
+	man := filepath.Join(dir, "file.manifest.json")
+	key := filepath.Join(dir, "pub.key")
+	cases := [][]string{
+		{"keygen", "-json", "-o", key},
+		{"manifest", "-json", "-piece-size", "64", "-o", man, src},
+		{"show", "-json", man},
+		{"verify", "-json", man, src},
+		{"magnet", "-json", "-peer", "127.0.0.1:6881", man},
+		{"sign", "-json", "-key", key, man},
+		{"check", "-json", "-dir", filepath.Join(dir, "pieces"), man},
+	}
+	for _, args := range cases {
+		var out bytes.Buffer
+		if err := run(args, &out); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		var doc map[string]any
+		decodeOne(t, &out, &doc)
+		if len(doc) == 0 {
+			t.Fatalf("%v: empty JSON object", args)
+		}
+	}
+	// Human output is unchanged when -json is absent.
+	var out bytes.Buffer
+	if err := run([]string{"show", man}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "name: file.bin") {
+		t.Fatalf("human show output changed: %q", out.String())
+	}
+}

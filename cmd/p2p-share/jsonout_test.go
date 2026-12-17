@@ -172,3 +172,37 @@ func TestManifestJSON(t *testing.T) {
 		t.Fatalf("default manifest_path %q", sum.ManifestPath)
 	}
 }
+
+func TestMagnetJSON(t *testing.T) {
+	dir := t.TempDir()
+	man := writeManifest(t, dir, "song.flac", bytes.Repeat([]byte("s"), 100), "64")
+	var out bytes.Buffer
+	err := run([]string{"magnet", "-json",
+		"-tracker", "http://127.0.0.1:6969", "-tracker", "http://127.0.0.1:6969",
+		"-peer", "127.0.0.1:6881", "-webseed", "https://example.com/song.flac", man}, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res magnetResult
+	decodeOne(t, &out, &res)
+	// The duplicate tracker is reported once, as embedded.
+	if len(res.Trackers) != 1 || res.Trackers[0] != "http://127.0.0.1:6969" {
+		t.Fatalf("trackers %v", res.Trackers)
+	}
+	if len(res.Peers) != 1 || len(res.WebSeeds) != 1 || res.Name != "song.flac" || len(res.RootHash) != 64 {
+		t.Fatalf("result %+v", res)
+	}
+	if !strings.HasPrefix(res.Magnet, "magnet:?") || res.TrustedKey != "" {
+		t.Fatalf("result %+v", res)
+	}
+	// No hints: lists are empty arrays in the raw JSON, not null.
+	out.Reset()
+	if err := run([]string{"magnet", "-json", man}, &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"trackers": []`, `"peers": []`, `"web_seeds": []`} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("missing %s in %s", want, out.String())
+		}
+	}
+}

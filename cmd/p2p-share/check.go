@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -95,9 +94,7 @@ func emitCheck(out io.Writer, m *manifest.Manifest, rep *store.AuditReport, res 
 		final = after
 	}
 	if asJSON {
-		enc := json.NewEncoder(out)
-		enc.SetIndent("", "  ")
-		if err := enc.Encode(checkOutput{Audit: rep, Repair: res, After: after}); err != nil {
+		if err := writeJSON(out, checkOutput{Audit: rep, Repair: res, After: after}); err != nil {
 			return err
 		}
 	} else {

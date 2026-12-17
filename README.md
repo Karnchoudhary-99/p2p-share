@@ -91,6 +91,9 @@ missing until each peer can reassemble and verify the whole file.
       overrides), checked before downloading; assembly is atomic
       per file, so a failure never truncates a previous output
       (spec: [docs/safe-output.md](docs/safe-output.md))
+- [x] JSON output: `manifest`/`show`/`verify`/`check`/`magnet`/
+      `keygen`/`sign` accept `-json` and print exactly one JSON
+      document for scripts (spec: [docs/json-output.md](docs/json-output.md))
 - [ ] Self-review checklist + public flip
 
 ## Design notes
@@ -278,6 +281,16 @@ missing until each peer can reassemble and verify the whole file.
   destination only once complete, per file for trees, so a piece
   corrupt on disk fails without truncating what was there.
   Unrelated files in an output tree are never touched.
+- Scripts never parse human text
+  ([docs/json-output.md](docs/json-output.md)): the reporting
+  commands (`manifest`, `show`, `verify`, `check`, `magnet`,
+  `keygen`, `sign`) accept `-json` and print exactly one JSON
+  document — stable snake_case fields, lists as `[]` never null,
+  optional fields absent rather than empty. Failure keeps both
+  signals: `verify -json` on a corrupt file prints
+  `{"ok": false, "error": ...}` and still exits non-zero.
+  `keygen -json` carries only public material; the private seed
+  never appears in output.
 - The wire protocol ([docs/protocol.md](docs/protocol.md)) pins each
   connection to one manifest root hash in the handshake, frames every
   message with a length prefix (zero length = keep-alive), caps
@@ -353,6 +366,7 @@ bash examples/demo-multi-tracker.sh
 bash examples/demo-connection-limits.sh
 bash examples/demo-blocklist.sh
 bash examples/demo-peer-bans.sh
+bash examples/demo-json.sh
 
 # Or fetch in order, start of the file first (preview/streaming):
 go run ./cmd/p2p-share get -peer 127.0.0.1:6881 -sequential -o hello-copy.txt examples/hello.manifest.json
@@ -381,4 +395,8 @@ go run ./cmd/p2p-share seed -ban-corrupt 0 examples/hello.manifest.json examples
 # Deep-check the local piece store; -repair removes proven-bad files:
 go run ./cmd/p2p-share check examples/hello.manifest.json
 go run ./cmd/p2p-share check -repair -json examples/hello.manifest.json
+
+# Machine-readable output for scripts (one JSON document):
+go run ./cmd/p2p-share show -json examples/hello.manifest.json
+go run ./cmd/p2p-share verify -json examples/hello.manifest.json examples/hello.txt
 ```

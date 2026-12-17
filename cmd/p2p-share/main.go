@@ -72,11 +72,12 @@ func cmdManifest(args []string, out io.Writer) error {
 	pieceSize := fs.Int64("piece-size", manifest.DefaultPieceSize, "piece size in bytes")
 	output := fs.String("o", "", "output manifest path (default <file>.manifest.json)")
 	signKey := fs.String("sign-key", "", "publisher private key file: sign the manifest at creation")
+	asJSON := fs.Bool("json", false, "print the created manifest summary as JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: p2p-share manifest [-piece-size N] [-o out] [-sign-key keyfile] <file|dir>")
+		return fmt.Errorf("usage: p2p-share manifest [-piece-size N] [-o out] [-sign-key keyfile] [-json] <file|dir>")
 	}
 	m, err := manifest.BuildPath(fs.Arg(0), *pieceSize)
 	if err != nil {
@@ -93,6 +94,11 @@ func cmdManifest(args []string, out io.Writer) error {
 	}
 	if err := m.Save(dest); err != nil {
 		return err
+	}
+	if *asJSON {
+		sum := summarizeManifest(m)
+		sum.ManifestPath = dest
+		return writeJSON(out, sum)
 	}
 	if m.IsMultiFile() {
 		fmt.Fprintf(out, "%s: %d files, %d bytes, %d pieces of %d, root %s\nmanifest written to %s\n",
@@ -121,11 +127,12 @@ func cmdMagnet(args []string, out io.Writer) error {
 	fs.Var(&trackers, "tracker", "tracker base URL to embed as a hint (repeatable)")
 	fs.Var(&peers, "peer", "peer address host:port to embed as a hint (repeatable)")
 	fs.Var(&webSeeds, "webseed", "http(s) URL hosting the file/stream to embed as a hint (repeatable)")
+	asJSON := fs.Bool("json", false, "print the link and its embedded hints as JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: p2p-share magnet [-tracker url ...] [-peer host:port ...] [-webseed url ...] <manifest.json>")
+		return fmt.Errorf("usage: p2p-share magnet [-tracker url ...] [-peer host:port ...] [-webseed url ...] [-json] <manifest.json>")
 	}
 	m, err := manifest.Load(fs.Arg(0))
 	if err != nil {
@@ -135,18 +142,40 @@ func cmdMagnet(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if *asJSON {
+		// Report the hints as embedded, not as typed: parse the
+		// built link back and re-render it, so the reported link
+		// is the canonical deduped one the hint lists describe.
+		parsed, err := magnet.Parse(link.String())
+		if err != nil {
+			return err
+		}
+		return writeJSON(out, magnetResult{
+			Magnet: parsed.String(), RootHash: parsed.RootHash, Name: parsed.Name,
+			Trackers: orEmpty(parsed.Trackers), Peers: orEmpty(parsed.Peers),
+			WebSeeds: orEmpty(parsed.WebSeeds), TrustedKey: parsed.TrustedKey,
+		})
+	}
 	fmt.Fprintln(out, link)
 	return nil
 }
 
-// show <manifest.json> prints a manifest summary.
+// show [-json] <manifest.json> prints a manifest summary.
 func cmdShow(args []string, out io.Writer) error {
-	if len(args) != 1 {
-		return fmt.Errorf("usage: p2p-share show <manifest.json>")
+	fs := flag.NewFlagSet("show", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "print the summary as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
 	}
-	m, err := manifest.Load(args[0])
+	if fs.NArg() != 1 {
+		return fmt.Errorf("usage: p2p-share show [-json] <manifest.json>")
+	}
+	m, err := manifest.Load(fs.Arg(0))
 	if err != nil {
 		return err
+	}
+	if *asJSON {
+		return writeJSON(out, summarizeManifest(m))
 	}
 	fmt.Fprintf(out, "name: %s\nsize: %d\npiece_size: %d\npieces: %d\nroot_hash: %s\n",
 		m.Name, m.Size, m.PieceSize, len(m.Pieces), m.RootHash)
@@ -177,17 +206,34 @@ func cmdShow(args []string, out io.Writer) error {
 	return nil
 }
 
-// verify <manifest.json> <file|dir> checks every piece in place.
+// verify [-json] <manifest.json> <file|dir> checks every piece in
+// place.
 func cmdVerify(args []string, out io.Writer) error {
-	if len(args) != 2 {
-		return fmt.Errorf("usage: p2p-share verify <manifest.json> <file|dir>")
+	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "print the result as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
 	}
-	m, err := manifest.Load(args[0])
+	if fs.NArg() != 2 {
+		return fmt.Errorf("usage: p2p-share verify [-json] <manifest.json> <file|dir>")
+	}
+	m, err := manifest.Load(fs.Arg(0))
 	if err != nil {
 		return err
 	}
-	if err := m.VerifyPath(args[1]); err != nil {
+	res := verifyResult{Name: m.Name, Path: fs.Arg(1), Pieces: len(m.Pieces), RootHash: m.RootHash}
+	if err := m.VerifyPath(fs.Arg(1)); err != nil {
+		if *asJSON {
+			res.Error = err.Error()
+			if jerr := writeJSON(out, res); jerr != nil {
+				return jerr
+			}
+		}
 		return err
+	}
+	res.OK = true
+	if *asJSON {
+		return writeJSON(out, res)
 	}
 	fmt.Fprintf(out, "ok: %d pieces verified, root %s\n", len(m.Pieces), m.RootHash)
 	return nil

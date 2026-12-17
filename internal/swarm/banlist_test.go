@@ -462,3 +462,67 @@ func TestBanStats(t *testing.T) {
 			s.ActiveBans, s.PeersBanned, s.BannedInbound, s.BannedOutbound)
 	}
 }
+
+func TestBannedAddressNotLearnedOrGossiped(t *testing.T) {
+	m, src := fixtureManifest(t, fixtureData(256), 64)
+	node := fixtureNode(t, m, src, nil)
+
+	// Learned while honest, purged when banned.
+	fresh := node.learnPeers([]string{"203.0.113.7:6881", "203.0.113.8:6881"}, nil)
+	if len(fresh) != 2 {
+		t.Fatalf("learned %v, want both addresses", fresh)
+	}
+	if !node.bans.recordCorrupt(banAddr("203.0.113.7", 6881), time.Now()) {
+		t.Fatal("could not ban for test")
+	}
+	// Direct registry ban (no purge): the gossip view must still
+	// exclude the banned address.
+	for _, known := range node.KnownPeers() {
+		if known == "203.0.113.7:6881" {
+			t.Fatal("banned address still in gossip view")
+		}
+	}
+	// And it is not re-learned from fresh gossip.
+	if fresh := node.learnPeers([]string{"203.0.113.7:9999"}, nil); len(fresh) != 0 {
+		t.Fatalf("re-learned banned address: %v", fresh)
+	}
+}
+
+func TestBanPurgesKnownPeers(t *testing.T) {
+	m, src := fixtureManifest(t, fixtureData(256), 64)
+	node := fixtureNode(t, m, src, nil)
+	node.learnPeers([]string{"127.0.0.1:6881", "203.0.113.8:6881"}, nil)
+
+	// Ban through a live connection, as production does.
+	addr := serve(t, node)
+	leecher := fixtureNode(t, m, src, func(int) bool { return false })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = leecher.Connect(ctx, addr) }()
+	deadline := time.Now().Add(10 * time.Second)
+	for node.PeerCount() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("leecher never connected")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	node.mu.Lock()
+	var conn *peer.Conn
+	for c := range node.peers {
+		conn = c
+	}
+	node.mu.Unlock()
+	if !node.banCorruptPeer(conn) {
+		t.Fatal("banCorruptPeer did not ban")
+	}
+	node.mu.Lock()
+	_, stillKnown := node.knownPeers["127.0.0.1:6881"]
+	_, otherKnown := node.knownPeers["203.0.113.8:6881"]
+	node.mu.Unlock()
+	if stillKnown {
+		t.Fatal("banned address left in known-peer registry")
+	}
+	if !otherKnown {
+		t.Fatal("unrelated known peer purged by the ban")
+	}
+}

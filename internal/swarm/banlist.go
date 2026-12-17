@@ -135,6 +135,15 @@ func (b *peerBans) bannedIP(ip netip.Addr, now time.Time) bool {
 	return true
 }
 
+// isBannedHostPort reports whether a "host:port" address names
+// a banned IP literal, without counting a refusal. Peer
+// exchange uses it to keep banned addresses out of the gossip
+// registry; hostnames are not judgeable here.
+func (b *peerBans) isBannedHostPort(hostPort string, now time.Time) bool {
+	ip, ok := ipFromHostPort(hostPort)
+	return ok && b.bannedIP(ip, now)
+}
+
 // refuseInbound reports whether an inbound connection from addr
 // is banned, counting the refusal.
 func (b *peerBans) refuseInbound(addr net.Addr, now time.Time) bool {
@@ -269,6 +278,15 @@ func (n *Node) banCorruptPeer(from *peer.Conn) bool {
 		return true
 	}
 	n.mu.Lock()
+	// The banned address leaves the gossip registry too: we
+	// will not dial it, and we will not introduce it to anyone
+	// else. (Other nodes make their own judgement; a ban is
+	// local evidence, not a verdict to broadcast.)
+	for known := range n.knownPeers {
+		if knownIP, ok := ipFromHostPort(known); ok && knownIP == ip {
+			delete(n.knownPeers, known)
+		}
+	}
 	var doomed []*peer.Conn
 	for c := range n.peers {
 		if c == from || c.RemoteID != from.RemoteID {

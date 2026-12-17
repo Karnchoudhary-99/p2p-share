@@ -102,3 +102,35 @@ func TestShowJSONTreeAndSigned(t *testing.T) {
 		t.Fatalf("magnet %q does not pin signer", sum.Magnet)
 	}
 }
+
+func TestVerifyJSON(t *testing.T) {
+	dir := t.TempDir()
+	data := bytes.Repeat([]byte("verify me "), 50)
+	man := writeManifest(t, dir, "data.bin", data, "64")
+	src := filepath.Join(dir, "data.bin")
+
+	var out bytes.Buffer
+	if err := run([]string{"verify", "-json", man, src}, &out); err != nil {
+		t.Fatal(err)
+	}
+	var res verifyResult
+	decodeOne(t, &out, &res)
+	if !res.OK || res.Name != "data.bin" || res.Path != src || res.Pieces == 0 || len(res.RootHash) != 64 || res.Error != "" {
+		t.Fatalf("result %+v", res)
+	}
+
+	// Corrupt a byte: JSON says ok:false with the reason, and the
+	// command still fails so `verify -json && next` gates correctly.
+	raw, _ := os.ReadFile(src)
+	raw[10] ^= 0xff
+	os.WriteFile(src, raw, 0o644)
+	out.Reset()
+	if err := run([]string{"verify", "-json", man, src}, &out); err == nil {
+		t.Fatal("corrupt file verified")
+	}
+	res = verifyResult{}
+	decodeOne(t, &out, &res)
+	if res.OK || res.Error == "" {
+		t.Fatalf("failure result %+v", res)
+	}
+}

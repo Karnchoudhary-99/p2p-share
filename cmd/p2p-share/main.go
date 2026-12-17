@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Karnchoudhary-99/p2p-share/internal/blocklist"
@@ -985,10 +984,9 @@ func cmdGet(args []string, out io.Writer) error {
 		fmt.Fprintf(out, "downloading %s: %d pieces missing, %d peer(s), %d web seed(s), %s order\n",
 			m.Name, len(node.Store().MissingPieces(wantedOrAll(wanted, len(m.Pieces)))), len(peers), len(webSeeds), order)
 		start := time.Now()
-		// OnProgress is called from peer and web-seed goroutines
-		// concurrently; serialise the writes so progress lines
-		// cannot interleave (or race on a non-thread-safe writer).
-		var progressMu sync.Mutex
+		// Progress: pieces, percent, bytes, smoothed speed and
+		// ETA on one throttled line (see progress.go).
+		reporter := newProgressReporter(out, false)
 		err := node.Download(ctx, peers, swarm.DownloadOptions{
 			RequestTimeout:  *requestTimeout,
 			NoEndgame:       *noEndgame,
@@ -999,11 +997,7 @@ func cmdGet(args []string, out io.Writer) error {
 			Wanted:          wanted,
 			WebSeeds:        webSeeds,
 			MaxPeers:        *maxPeers,
-			OnProgress: func(p swarm.Progress) {
-				progressMu.Lock()
-				fmt.Fprintf(out, "\r%d/%d pieces", p.Have, p.Total)
-				progressMu.Unlock()
-			},
+			OnProgress:      reporter.report,
 		})
 		fmt.Fprintln(out)
 		if err != nil {

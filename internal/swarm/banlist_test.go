@@ -438,3 +438,27 @@ func TestOutOfRangePieceDoesNotBan(t *testing.T) {
 		t.Fatalf("out-of-range piece banned the sender: active=%d imposed=%d", active, banned)
 	}
 }
+
+func TestBanStats(t *testing.T) {
+	m, src := fixtureManifest(t, fixtureData(256), 64)
+	node := fixtureNode(t, m, src, nil)
+	if s := node.Stats(); s.ActiveBans != 0 || s.PeersBanned != 0 {
+		t.Fatalf("fresh node bans active=%d imposed=%d, want 0/0", s.ActiveBans, s.PeersBanned)
+	}
+	banLoopback(t, node)
+	addr := serve(t, node)
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = readSome(t, c)
+	if err := node.Connect(context.Background(), addr); !errors.Is(err, ErrPeerBanned) {
+		t.Fatalf("Connect err = %v, want ErrPeerBanned", err)
+	}
+	s := node.Stats()
+	if s.ActiveBans != 1 || s.PeersBanned != 1 || s.BannedInbound != 1 || s.BannedOutbound != 1 {
+		t.Fatalf("stats bans active=%d imposed=%d in=%d out=%d, want 1/1/1/1",
+			s.ActiveBans, s.PeersBanned, s.BannedInbound, s.BannedOutbound)
+	}
+}

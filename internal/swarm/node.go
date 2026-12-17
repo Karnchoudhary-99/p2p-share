@@ -316,7 +316,16 @@ type Stats struct {
 	BlocklistEntries int64
 	BlockedInbound   int64
 	BlockedOutbound  int64
-	Peers            []PeerStats
+	// ActiveBans is how many addresses are banned right now for
+	// sending corrupt data; PeersBanned counts bans imposed
+	// over the node's lifetime, and BannedInbound/
+	// BannedOutbound count connections and dials the bans have
+	// refused (see banlist.go).
+	ActiveBans     int64
+	PeersBanned    int64
+	BannedInbound  int64
+	BannedOutbound int64
+	Peers          []PeerStats
 }
 
 // Stats snapshots transfer totals and per-peer state.
@@ -328,6 +337,7 @@ func (n *Node) Stats() Stats {
 	downRate, downWaits, downWait := n.downLimit.snapshot()
 	inboundLive, inboundLimits, inboundRefused := n.inbound.snapshot()
 	blockEntries, blockedIn, blockedOut := n.blocked.snapshot()
+	activeBans, peersBanned, bannedIn, bannedOut := n.bans.snapshot(now)
 	s := Stats{Uploaded: n.totalUp, Downloaded: n.totalDown,
 		UploadLimit: upRate, DownloadLimit: downRate,
 		ThrottleWaits:        upWaits + downWaits,
@@ -353,7 +363,11 @@ func (n *Node) Stats() Stats {
 		InboundRefused:       inboundRefused,
 		BlocklistEntries:     blockEntries,
 		BlockedInbound:       blockedIn,
-		BlockedOutbound:      blockedOut}
+		BlockedOutbound:      blockedOut,
+		ActiveBans:           activeBans,
+		PeersBanned:          peersBanned,
+		BannedInbound:        bannedIn,
+		BannedOutbound:       bannedOut}
 	for c, st := range n.peers {
 		s.Peers = append(s.Peers, PeerStats{
 			Addr:       c.RemoteAddr().String(),

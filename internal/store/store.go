@@ -5,6 +5,7 @@ package store
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -178,19 +179,76 @@ func (s *Store) Assemble(out string) error {
 	if s.m.IsMultiFile() {
 		return s.assembleMulti(out, s.m.Files)
 	}
-	f, err := os.Create(out)
+	// Assembled beside the destination and renamed over it only
+	// once every piece verified: a piece corrupt on disk fails
+	// the assembly without truncating whatever already sits at
+	// out. See docs/safe-output.md.
+	return writeFileAtomic(out, func(w io.Writer) error {
+		for i := range s.m.Pieces {
+			data, err := s.Get(i)
+			if err != nil {
+				return err
+			}
+			if _, err := w.Write(data); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// writeFileAtomic writes dest by filling a temporary file in the
+// same directory and renaming it over dest. The rename is atomic
+// on one filesystem, so dest is always either the old contents or
+// the complete new ones — never a truncated mix, even if the
+// write fails or the process dies midway. A failed write removes
+// the temporary file. An existing regular file's permissions are
+// carried over; a new file gets 0644. A symlink at dest is
+// replaced itself; its target is never written through.
+func writeFileAtomic(dest string, write func(io.Writer) error) error {
+	dir := filepath.Dir(dest)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	mode := os.FileMode(0o644)
+	if info, err := os.Lstat(dest); err == nil && info.Mode().IsRegular() {
+		mode = info.Mode().Perm()
+	}
+	f, err := os.CreateTemp(dir, ".assemble-*")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	for i := range s.m.Pieces {
-		data, err := s.Get(i)
-		if err != nil {
-			return err
-		}
-		if _, err := f.Write(data); err != nil {
-			return err
-		}
+	tmp := f.Name()
+	fail := func(err error) error {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := write(f); err != nil {
+		return fail(err)
+	}
+	if err := f.Chmod(mode); err != nil {
+		return fail(err)
+	}
+	// Flush before the rename so a power loss cannot leave the
+	// new name pointing at unwritten blocks.
+	if err := f.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, dest); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	// Best effort: make the rename itself durable. Some
+	// filesystems/platforms refuse directory syncs; the rename
+	// has still happened, so this never fails the write.
+	if d, err := os.Open(dir); err == nil {
+		d.Sync()
+		d.Close()
 	}
 	return nil
 }

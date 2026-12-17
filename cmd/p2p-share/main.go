@@ -139,14 +139,22 @@ func cmdMagnet(args []string, out io.Writer) error {
 	return nil
 }
 
-// show <manifest.json> prints a manifest summary.
+// show [-json] <manifest.json> prints a manifest summary.
 func cmdShow(args []string, out io.Writer) error {
-	if len(args) != 1 {
-		return fmt.Errorf("usage: p2p-share show <manifest.json>")
+	fs := flag.NewFlagSet("show", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "print the summary as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
 	}
-	m, err := manifest.Load(args[0])
+	if fs.NArg() != 1 {
+		return fmt.Errorf("usage: p2p-share show [-json] <manifest.json>")
+	}
+	m, err := manifest.Load(fs.Arg(0))
 	if err != nil {
 		return err
+	}
+	if *asJSON {
+		return writeJSON(out, summarizeManifest(m))
 	}
 	fmt.Fprintf(out, "name: %s\nsize: %d\npiece_size: %d\npieces: %d\nroot_hash: %s\n",
 		m.Name, m.Size, m.PieceSize, len(m.Pieces), m.RootHash)

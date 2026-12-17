@@ -3,6 +3,9 @@ package main
 import (
 	"encoding/json"
 	"io"
+
+	"github.com/Karnchoudhary-99/p2p-share/internal/magnet"
+	"github.com/Karnchoudhary-99/p2p-share/internal/manifest"
 )
 
 // writeJSON prints v as one indented JSON document. Commands that
@@ -24,4 +27,59 @@ func orEmpty(in []string) []string {
 		return []string{}
 	}
 	return in
+}
+
+// fileSummary is one entry of a multi-file manifest in -json output.
+// FirstPiece/LastPiece are the piece range a selective download of
+// this file would fetch, boundary pieces included; both are omitted
+// for an empty file, which no piece covers.
+type fileSummary struct {
+	Path       string `json:"path"`
+	Size       int64  `json:"size"`
+	Offset     int64  `json:"offset"`
+	FirstPiece *int   `json:"first_piece,omitempty"`
+	LastPiece  *int   `json:"last_piece,omitempty"`
+}
+
+// manifestSummary is the -json shape shared by show and manifest:
+// everything the human summary prints, as fields. Signer and
+// Fingerprint are present only for a signed manifest; Files only
+// for a multi-file (tree) manifest; ManifestPath only when the
+// command wrote the manifest file (manifest, not show).
+type manifestSummary struct {
+	Name         string        `json:"name"`
+	Size         int64         `json:"size"`
+	PieceSize    int64         `json:"piece_size"`
+	Pieces       int           `json:"pieces"`
+	RootHash     string        `json:"root_hash"`
+	MultiFile    bool          `json:"multi_file"`
+	Signed       bool          `json:"signed"`
+	Signer       string        `json:"signer,omitempty"`
+	Fingerprint  string        `json:"fingerprint,omitempty"`
+	Magnet       string        `json:"magnet,omitempty"`
+	ManifestPath string        `json:"manifest_path,omitempty"`
+	Files        []fileSummary `json:"files,omitempty"`
+}
+
+func summarizeManifest(m *manifest.Manifest) manifestSummary {
+	sum := manifestSummary{
+		Name: m.Name, Size: m.Size, PieceSize: m.PieceSize,
+		Pieces: len(m.Pieces), RootHash: m.RootHash,
+		MultiFile: m.IsMultiFile(), Signed: m.IsSigned(),
+	}
+	if m.IsSigned() {
+		sum.Signer = m.SignerPublicKey()
+		sum.Fingerprint = m.SignerFingerprint()
+	}
+	if link, err := magnet.FromManifest(m, nil, nil); err == nil {
+		sum.Magnet = link.String()
+	}
+	for _, f := range m.Files {
+		fs := fileSummary{Path: f.Path, Size: f.Size, Offset: f.Offset}
+		if first, last, ok := m.PieceRange(f); ok {
+			fs.FirstPiece, fs.LastPiece = &first, &last
+		}
+		sum.Files = append(sum.Files, fs)
+	}
+	return sum
 }

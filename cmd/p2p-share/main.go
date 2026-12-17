@@ -72,11 +72,12 @@ func cmdManifest(args []string, out io.Writer) error {
 	pieceSize := fs.Int64("piece-size", manifest.DefaultPieceSize, "piece size in bytes")
 	output := fs.String("o", "", "output manifest path (default <file>.manifest.json)")
 	signKey := fs.String("sign-key", "", "publisher private key file: sign the manifest at creation")
+	asJSON := fs.Bool("json", false, "print the created manifest summary as JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: p2p-share manifest [-piece-size N] [-o out] [-sign-key keyfile] <file|dir>")
+		return fmt.Errorf("usage: p2p-share manifest [-piece-size N] [-o out] [-sign-key keyfile] [-json] <file|dir>")
 	}
 	m, err := manifest.BuildPath(fs.Arg(0), *pieceSize)
 	if err != nil {
@@ -93,6 +94,11 @@ func cmdManifest(args []string, out io.Writer) error {
 	}
 	if err := m.Save(dest); err != nil {
 		return err
+	}
+	if *asJSON {
+		sum := summarizeManifest(m)
+		sum.ManifestPath = dest
+		return writeJSON(out, sum)
 	}
 	if m.IsMultiFile() {
 		fmt.Fprintf(out, "%s: %d files, %d bytes, %d pieces of %d, root %s\nmanifest written to %s\n",

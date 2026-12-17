@@ -664,6 +664,13 @@ func (n *Node) HandleConn(ctx context.Context, raw net.Conn) error {
 		raw.Close()
 		return ErrPeerBlocked
 	}
+	// A banned address is refused at the same point, before the
+	// slot reservation and the handshake: it learns nothing and
+	// crowds nobody out.
+	if n.bans.refuseInbound(raw.RemoteAddr(), time.Now()) {
+		raw.Close()
+		return ErrPeerBanned
+	}
 	release, ok := n.inbound.reserve(raw.RemoteAddr())
 	if !ok {
 		raw.Close()
@@ -692,6 +699,12 @@ func (n *Node) Connect(ctx context.Context, addr string) error {
 	if n.blocked.refuseOutboundHostPort(addr) {
 		return fmt.Errorf("connect %s: %w", addr, ErrPeerBlocked)
 	}
+	// A banned peer is likewise never dialled (IP literal) and
+	// never handshaken (hostname that resolved to the banned
+	// address).
+	if n.bans.refuseOutboundHostPort(addr, time.Now()) {
+		return fmt.Errorf("connect %s: %w", addr, ErrPeerBanned)
+	}
 	dialer := net.Dialer{Timeout: HandshakeTimeout}
 	raw, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
@@ -700,6 +713,10 @@ func (n *Node) Connect(ctx context.Context, addr string) error {
 	if n.blocked.refuseOutboundAddr(raw.RemoteAddr()) {
 		raw.Close()
 		return fmt.Errorf("connect %s: %w", addr, ErrPeerBlocked)
+	}
+	if n.bans.refuseOutboundAddr(raw.RemoteAddr(), time.Now()) {
+		raw.Close()
+		return fmt.Errorf("connect %s: %w", addr, ErrPeerBanned)
 	}
 	c, err := peer.ExchangeHandshake(raw, n.root, n.id, HandshakeTimeout)
 	if err != nil {

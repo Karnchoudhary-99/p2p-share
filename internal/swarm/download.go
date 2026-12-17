@@ -580,6 +580,12 @@ func (d *download) runPeer(ctx context.Context, addr string) error {
 	if n.blocked.refuseOutboundHostPort(addr) {
 		return ErrPeerBlocked
 	}
+	// A banned address is refused the same way, however it was
+	// learned: being re-gossiped does not launder a corrupt
+	// sender back into the download.
+	if n.bans.refuseOutboundHostPort(addr, time.Now()) {
+		return ErrPeerBanned
+	}
 	dialer := net.Dialer{Timeout: HandshakeTimeout}
 	raw, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
@@ -588,6 +594,10 @@ func (d *download) runPeer(ctx context.Context, addr string) error {
 	if n.blocked.refuseOutboundAddr(raw.RemoteAddr()) {
 		raw.Close()
 		return ErrPeerBlocked
+	}
+	if n.bans.refuseOutboundAddr(raw.RemoteAddr(), time.Now()) {
+		raw.Close()
+		return ErrPeerBanned
 	}
 	c, err := peer.ExchangeHandshake(raw, n.root, n.id, HandshakeTimeout)
 	if err != nil {

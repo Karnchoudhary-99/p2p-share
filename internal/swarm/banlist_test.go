@@ -1,6 +1,9 @@
 package swarm
 
 import (
+	"context"
+	"errors"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -152,5 +155,121 @@ func TestPeerBanRegistryIsBounded(t *testing.T) {
 	last := net.IPv4(10, byte(i>>16), byte(i>>8), byte(i))
 	if !b.refuseInbound(&net.TCPAddr{IP: last, Port: 6881}, now) {
 		t.Fatal("freshest ban was evicted")
+	}
+}
+
+func banLoopback(t *testing.T, node *Node) {
+	t.Helper()
+	if !node.bans.recordCorrupt(banAddr("127.0.0.1", 6881), time.Now()) {
+		t.Fatal("could not ban loopback for test")
+	}
+}
+
+func TestBannedInboundRefusedBeforeHandshake(t *testing.T) {
+	m, src := fixtureManifest(t, fixtureData(256), 64)
+	node := fixtureNode(t, m, src, nil)
+	banLoopback(t, node)
+	addr := serve(t, node)
+
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := readSome(t, c); !errors.Is(err, io.EOF) {
+		t.Fatalf("banned connection read err = %v, want EOF (closed unhandshaken)", err)
+	}
+	if _, _, inbound, _ := node.bans.snapshot(time.Now()); inbound != 1 {
+		t.Fatalf("banned inbound refusals = %d, want 1", inbound)
+	}
+	// Refused before the slot reservation, like the blocklist:
+	// banned arrivals must not consume inbound capacity.
+	if live, _, _ := node.inbound.snapshot(); live != 0 {
+		t.Fatalf("live inbound = %d, want 0 (banned peer took a slot)", live)
+	}
+}
+
+func TestConnectRefusesBannedPeer(t *testing.T) {
+	m, src := fixtureManifest(t, fixtureData(256), 64)
+	seeder := fixtureNode(t, m, src, nil)
+	addr := serve(t, seeder)
+
+	leecher := fixtureNode(t, m, src, func(int) bool { return false })
+	banLoopback(t, leecher)
+
+	// IP literal: refused before dialling.
+	if err := leecher.Connect(context.Background(), addr); !errors.Is(err, ErrPeerBanned) {
+		t.Fatalf("Connect(banned literal) err = %v, want ErrPeerBanned", err)
+	}
+	// Hostname resolving to the banned address: dialled, then
+	// closed before the handshake.
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := leecher.Connect(context.Background(), net.JoinHostPort("localhost", port)); !errors.Is(err, ErrPeerBanned) {
+		t.Fatalf("Connect(localhost to banned) err = %v, want ErrPeerBanned", err)
+	}
+	if _, _, _, outbound := leecher.bans.snapshot(time.Now()); outbound != 2 {
+		t.Fatalf("banned outbound refusals = %d, want 2", outbound)
+	}
+	if seeder.PeerCount() != 0 {
+		t.Fatal("seeder holds a connection from a banned peer")
+	}
+}
+
+func TestDownloadSkipsBannedPeer(t *testing.T) {
+	m, src := fixtureManifest(t, fixtureData(256), 64)
+	seeder := fixtureNode(t, m, src, nil)
+	addr := serve(t, seeder)
+
+	leecher := fixtureNode(t, m, src, func(int) bool { return false })
+	banLoopback(t, leecher)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := leecher.Download(ctx, []string{addr}, DownloadOptions{}); err == nil {
+		t.Fatal("download from only a banned peer succeeded")
+	}
+	if _, _, _, outbound := leecher.bans.snapshot(time.Now()); outbound != 1 {
+		t.Fatalf("banned outbound refusals = %d, want 1", outbound)
+	}
+	if leecher.Store().Complete() {
+		t.Fatal("store complete after a refused download")
+	}
+}
+
+func TestBanClosesLiveConnectionsFromSameIP(t *testing.T) {
+	m, src := fixtureManifest(t, fixtureData(256), 64)
+	seeder := fixtureNode(t, m, src, nil)
+	addr := serve(t, seeder)
+	leecher := fixtureNode(t, m, src, func(int) bool { return false })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- leecher.Connect(ctx, addr) }()
+	deadline := time.Now().Add(10 * time.Second)
+	for seeder.PeerCount() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("leecher never connected")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// The ban lands while the connection is live (the corrupt
+	// piece arrived on another connection from the same
+	// address): this connection must go too.
+	if !seeder.banCorruptPeer(banAddr("127.0.0.1", 40000)) {
+		t.Fatal("banCorruptPeer did not ban")
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("live connection from banned IP was not closed")
+	}
+	for seeder.PeerCount() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("seeder still holds the banned connection")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

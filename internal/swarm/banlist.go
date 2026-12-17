@@ -6,6 +6,8 @@ import (
 	"net/netip"
 	"sync"
 	"time"
+
+	"github.com/Karnchoudhary-99/p2p-share/internal/peer"
 )
 
 // Peer bans are the node's memory of provably corrupt senders.
@@ -244,4 +246,33 @@ func ipFromHostPort(hostPort string) (netip.Addr, bool) {
 // banCorruptPeer).
 func (n *Node) ConfigurePeerBans(duration time.Duration) {
 	n.bans.configure(duration)
+}
+
+// banCorruptPeer bans addr for sending corrupt data and closes
+// every live connection from the same IP, not just the one that
+// was caught: a second connection from that address is the same
+// sender with a different port, and letting it keep serving
+// would make the ban decorative. It reports whether a ban is in
+// force. Callers still return their hash-mismatch error, which
+// drops the caught connection through the normal path.
+func (n *Node) banCorruptPeer(addr net.Addr) bool {
+	if !n.bans.recordCorrupt(addr, time.Now()) {
+		return false
+	}
+	ip, ok := ipFromAddr(addr)
+	if !ok {
+		return true
+	}
+	n.mu.Lock()
+	var doomed []*peer.Conn
+	for c := range n.peers {
+		if peerIP, ok := ipFromAddr(c.RemoteAddr()); ok && peerIP == ip {
+			doomed = append(doomed, c)
+		}
+	}
+	n.mu.Unlock()
+	for _, c := range doomed {
+		c.Close()
+	}
+	return true
 }

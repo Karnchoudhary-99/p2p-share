@@ -206,3 +206,31 @@ func TestMagnetJSON(t *testing.T) {
 		}
 	}
 }
+
+func TestKeygenJSONNeverLeaksPrivateKey(t *testing.T) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "pub.key")
+	var out bytes.Buffer
+	if err := run([]string{"keygen", "-json", "-o", key}, &out); err != nil {
+		t.Fatal(err)
+	}
+	var res keygenResult
+	decodeOne(t, &out, &res)
+	if res.PrivateKeyPath != key || len(res.PublicKey) != 64 || res.Fingerprint == "" {
+		t.Fatalf("result %+v", res)
+	}
+	seed, err := os.ReadFile(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), strings.TrimSpace(string(seed))) {
+		t.Fatal("private key seed leaked into -json output")
+	}
+	info, err := os.Stat(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("key file mode %v, want 0600", info.Mode().Perm())
+	}
+}

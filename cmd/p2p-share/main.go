@@ -144,13 +144,14 @@ func cmdMagnet(args []string, out io.Writer) error {
 	}
 	if *asJSON {
 		// Report the hints as embedded, not as typed: parse the
-		// built link back so dedupe/escaping are already settled.
+		// built link back and re-render it, so the reported link
+		// is the canonical deduped one the hint lists describe.
 		parsed, err := magnet.Parse(link.String())
 		if err != nil {
 			return err
 		}
 		return writeJSON(out, magnetResult{
-			Magnet: link.String(), RootHash: parsed.RootHash, Name: parsed.Name,
+			Magnet: parsed.String(), RootHash: parsed.RootHash, Name: parsed.Name,
 			Trackers: orEmpty(parsed.Trackers), Peers: orEmpty(parsed.Peers),
 			WebSeeds: orEmpty(parsed.WebSeeds), TrustedKey: parsed.TrustedKey,
 		})

@@ -192,6 +192,9 @@ func TestMagnetJSON(t *testing.T) {
 	if len(res.Peers) != 1 || len(res.WebSeeds) != 1 || res.Name != "song.flac" || len(res.RootHash) != 64 {
 		t.Fatalf("result %+v", res)
 	}
+	if strings.Count(res.Magnet, "tr=") != 1 {
+		t.Fatalf("reported magnet still carries the duplicate tracker: %q", res.Magnet)
+	}
 	if !strings.HasPrefix(res.Magnet, "magnet:?") || res.TrustedKey != "" {
 		t.Fatalf("result %+v", res)
 	}

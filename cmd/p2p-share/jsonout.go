@@ -17,6 +17,9 @@ import (
 func writeJSON(out io.Writer, v any) error {
 	enc := json.NewEncoder(out)
 	enc.SetIndent("", "  ")
+	// Magnet links carry & separators; HTML-escaping them to
+	// \u0026 is valid JSON but hostile to copy-paste from a log.
+	enc.SetEscapeHTML(false)
 	return enc.Encode(v)
 }
 

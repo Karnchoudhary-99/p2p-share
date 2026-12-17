@@ -134,3 +134,41 @@ func TestVerifyJSON(t *testing.T) {
 		t.Fatalf("failure result %+v", res)
 	}
 }
+
+func TestManifestJSON(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "release.bin")
+	os.WriteFile(src, bytes.Repeat([]byte("r"), 200), 0o644)
+	man := filepath.Join(dir, "release.manifest.json")
+	var out bytes.Buffer
+	if err := run([]string{"manifest", "-json", "-piece-size", "64", "-o", man, src}, &out); err != nil {
+		t.Fatal(err)
+	}
+	var sum manifestSummary
+	decodeOne(t, &out, &sum)
+	if sum.ManifestPath != man || sum.Name != "release.bin" || sum.Pieces != 4 || sum.MultiFile {
+		t.Fatalf("summary %+v", sum)
+	}
+	// The file the JSON names is the manifest show -json reads back,
+	// with the same root and no manifest_path of its own.
+	out.Reset()
+	if err := run([]string{"show", "-json", sum.ManifestPath}, &out); err != nil {
+		t.Fatal(err)
+	}
+	var shown manifestSummary
+	decodeOne(t, &out, &shown)
+	if shown.RootHash != sum.RootHash || shown.ManifestPath != "" {
+		t.Fatalf("shown %+v vs created %+v", shown, sum)
+	}
+	// Default output path is reported too, so a script never has to
+	// guess where the manifest landed.
+	out.Reset()
+	if err := run([]string{"manifest", "-json", src}, &out); err != nil {
+		t.Fatal(err)
+	}
+	sum = manifestSummary{}
+	decodeOne(t, &out, &sum)
+	if sum.ManifestPath != src+".manifest.json" {
+		t.Fatalf("default manifest_path %q", sum.ManifestPath)
+	}
+}

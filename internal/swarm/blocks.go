@@ -441,9 +441,7 @@ func (d *download) handleBlock(ctx context.Context, p *dlPeer, msg *peer.Message
 	if !had {
 		n.broadcastHave(index, p.conn)
 		n.notifyAcquired()
-		if d.opts.OnProgress != nil && d.wantedSet[index] {
-			d.opts.OnProgress(d.have(), len(d.wanted))
-		}
+		d.reportProgress(index)
 	}
 	// Freed pipeline slots and a freed block window: let idle peers
 	// refill, and top up this peer's next pieces.

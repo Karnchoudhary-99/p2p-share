@@ -366,9 +366,9 @@ func TestDuplicatePieceArrivalReportedOnce(t *testing.T) {
 	var progress [][2]int
 	d := &download{
 		node: node,
-		opts: DownloadOptions{OnProgress: func(have, total int) {
+		opts: DownloadOptions{OnProgress: func(p Progress) {
 			mu.Lock()
-			progress = append(progress, [2]int{have, total})
+			progress = append(progress, [2]int{p.Have, p.Total})
 			mu.Unlock()
 		}}.withDefaults(),
 		wanted:    []int{0, 1},

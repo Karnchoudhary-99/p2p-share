@@ -21,9 +21,9 @@ func TestDownloadOnlyWantedPieces(t *testing.T) {
 	// Unsorted with a duplicate: normalised before use.
 	err := leecher.Download(ctx, []string{serve(t, seeder)}, DownloadOptions{
 		Wanted: []int{9, 2, 5, 2},
-		OnProgress: func(have, total int) {
+		OnProgress: func(p Progress) {
 			mu.Lock()
-			progress = append(progress, [2]int{have, total})
+			progress = append(progress, [2]int{p.Have, p.Total})
 			mu.Unlock()
 		},
 	})

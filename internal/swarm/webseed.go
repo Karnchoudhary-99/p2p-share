@@ -154,9 +154,7 @@ func (d *download) fetchWebPiece(ctx context.Context, seeds []*webseed.Client, s
 		if !had {
 			n.broadcastHave(index, nil)
 			n.notifyAcquired()
-			if d.opts.OnProgress != nil && d.wantedSet[index] {
-				d.opts.OnProgress(d.have(), len(d.wanted))
-			}
+			d.reportProgress(index)
 		}
 		return
 	}

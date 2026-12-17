@@ -83,6 +83,9 @@ missing until each peer can reassemble and verify the whole file.
       or disables it), refused before the handshake in both
       directions and kept out of peer exchange
       (spec: [docs/peer-bans.md](docs/peer-bans.md))
+- [x] Download progress: exact bytes, percent, smoothed speed
+      and ETA on one throttled line; `-quiet` for scripts
+      (spec: [docs/progress.md](docs/progress.md))
 - [ ] Self-review checklist + public flip
 
 ## Design notes
@@ -253,6 +256,13 @@ missing until each peer can reassemble and verify the whole file.
   cannot be attributed. Honest peers behind the same NAT address
   keep live connections but share the refusal until expiry —
   the stated cost of an IP ban.
+- Progress is honest ([docs/progress.md](docs/progress.md)): `get`
+  shows pieces, byte percent, exact bytes, smoothed speed and ETA
+  on one throttled line. Bytes come from per-piece manifest
+  lengths (the short final piece and selective subsets count
+  exactly), resumed pieces never inflate the speed, and an
+  unmeasurable rate shows `--/s ETA --` rather than a fabricated
+  zero. `-quiet` drops the line for scripts; the summary stays.
 - The wire protocol ([docs/protocol.md](docs/protocol.md)) pins each
   connection to one manifest root hash in the handshake, frames every
   message with a length prefix (zero length = keep-alive), caps

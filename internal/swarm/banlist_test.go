@@ -7,6 +7,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/Karnchoudhary-99/p2p-share/internal/peer"
 )
 
 func banAddr(ip string, port int) *net.TCPAddr {
@@ -238,38 +240,81 @@ func TestDownloadSkipsBannedPeer(t *testing.T) {
 	}
 }
 
-func TestBanClosesLiveConnectionsFromSameIP(t *testing.T) {
+func TestBanClosesCaughtPeersConnectionsOnly(t *testing.T) {
 	m, src := fixtureManifest(t, fixtureData(256), 64)
 	seeder := fixtureNode(t, m, src, nil)
 	addr := serve(t, seeder)
-	leecher := fixtureNode(t, m, src, func(int) bool { return false })
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- leecher.Connect(ctx, addr) }()
-	deadline := time.Now().Add(10 * time.Second)
-	for seeder.PeerCount() != 1 {
-		if time.Now().After(deadline) {
-			t.Fatal("leecher never connected")
+	connect := func(node *Node) chan error {
+		if node == nil {
+			node = fixtureNode(t, m, src, func(int) bool { return false })
 		}
-		time.Sleep(10 * time.Millisecond)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		done := make(chan error, 1)
+		go func() { done <- node.Connect(ctx, addr) }()
+		return done
 	}
-	// The ban lands while the connection is live (the corrupt
-	// piece arrived on another connection from the same
-	// address): this connection must go too.
-	if !seeder.banCorruptPeer(banAddr("127.0.0.1", 40000)) {
+	waitPeers := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for seeder.PeerCount() != want {
+			if time.Now().After(deadline) {
+				t.Fatalf("seeder peers = %d, want %d", seeder.PeerCount(), want)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	caughtNode := fixtureNode(t, m, src, func(int) bool { return false })
+	caught := connect(caughtNode)
+	waitPeers(1)
+	// The seeder-side view of the caught connection.
+	seeder.mu.Lock()
+	var caughtConn *peer.Conn
+	for c := range seeder.peers {
+		caughtConn = c
+	}
+	seeder.mu.Unlock()
+
+	// The caught peer holds a second connection (same node,
+	// same peer ID, another socket), and an honest peer behind
+	// the same address (here: loopback) connects too.
+	caughtSecond := connect(caughtNode)
+	honest := connect(nil)
+	waitPeers(3)
+
+	if !seeder.banCorruptPeer(caughtConn) {
 		t.Fatal("banCorruptPeer did not ban")
 	}
+	// The caught peer's connection is closed by the caller's
+	// error path in production; here the test closes it the
+	// same way, and the honest neighbour must survive.
+	caughtConn.Close()
 	select {
-	case <-done:
+	case <-caught:
 	case <-time.After(10 * time.Second):
-		t.Fatal("live connection from banned IP was not closed")
+		t.Fatal("caught connection was not closed")
 	}
-	for seeder.PeerCount() != 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("seeder still holds the banned connection")
-		}
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-caughtSecond:
+	case <-time.After(10 * time.Second):
+		t.Fatal("caught peer's second connection was not closed by the ban")
+	}
+	waitPeers(1)
+	select {
+	case err := <-honest:
+		t.Fatalf("honest same-IP peer was cut by the ban: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	// But a fresh connection from the banned address is refused,
+	// whoever it claims to be.
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := readSome(t, c); !errors.Is(err, io.EOF) {
+		t.Fatalf("fresh connection from banned IP read err = %v, want EOF", err)
 	}
 }

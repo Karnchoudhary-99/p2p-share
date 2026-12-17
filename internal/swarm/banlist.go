@@ -248,24 +248,31 @@ func (n *Node) ConfigurePeerBans(duration time.Duration) {
 	n.bans.configure(duration)
 }
 
-// banCorruptPeer bans addr for sending corrupt data and closes
-// every live connection from the same IP, not just the one that
-// was caught: a second connection from that address is the same
-// sender with a different port, and letting it keep serving
-// would make the ban decorative. It reports whether a ban is in
-// force. Callers still return their hash-mismatch error, which
-// drops the caught connection through the normal path.
-func (n *Node) banCorruptPeer(addr net.Addr) bool {
-	if !n.bans.recordCorrupt(addr, time.Now()) {
+// banCorruptPeer bans the address a corrupt piece arrived from
+// and closes that peer's other live connections — same IP and
+// same peer ID, i.e. the same sender on another socket. Other
+// peers behind the same NAT address keep their live
+// connections: the proof names one sender, and cutting honest
+// neighbours mid-transfer would punish them for an address
+// they happen to share. (New connections from the address are
+// refused until expiry; that collateral is the documented cost
+// of an IP ban.) It reports whether a ban is in force. Callers
+// still return their hash-mismatch error, which drops the
+// caught connection through the normal path.
+func (n *Node) banCorruptPeer(from *peer.Conn) bool {
+	if !n.bans.recordCorrupt(from.RemoteAddr(), time.Now()) {
 		return false
 	}
-	ip, ok := ipFromAddr(addr)
+	ip, ok := ipFromAddr(from.RemoteAddr())
 	if !ok {
 		return true
 	}
 	n.mu.Lock()
 	var doomed []*peer.Conn
 	for c := range n.peers {
+		if c == from || c.RemoteID != from.RemoteID {
+			continue
+		}
 		if peerIP, ok := ipFromAddr(c.RemoteAddr()); ok && peerIP == ip {
 			doomed = append(doomed, c)
 		}

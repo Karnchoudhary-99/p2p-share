@@ -209,6 +209,11 @@ func TestCorruptBlockSoleContributorDropped(t *testing.T) {
 	if got := leecher.Stats().BlocksReceived; got <= 4 {
 		t.Errorf("BlocksReceived = %d, want the corrupt assembly plus re-fetch (>4)", got)
 	}
+	// The sole contributor is provably corrupt, so it is banned,
+	// not merely dropped.
+	if active, banned, _, _ := leecher.bans.snapshot(time.Now()); active != 1 || banned != 1 {
+		t.Errorf("bans active=%d imposed=%d, want 1/1", active, banned)
+	}
 }
 
 // A legacy peer (zero reserved bytes) is only ever sent whole-piece

@@ -403,23 +403,33 @@ func (d *download) handleBlock(ctx context.Context, p *dlPeer, msg *peer.Message
 	// whole piece arrival.
 	if !n.m.VerifyPiece(index, assembled) {
 		d.freeCorruptPiece(index)
+		// A sole contributor is provably the corrupt sender,
+		// even when another peer delivered the final block of a
+		// different assembly path — ban it, and close its
+		// connection if it is not the one being handled here.
+		banned := sole != nil && n.banCorruptPeer(sole.conn)
 		if sole != nil && sole != p {
-			// Provably the corrupt sender, even though another
-			// peer delivered the final block.
 			sole.conn.Close()
 		}
 		d.notifyOthers(p)
 		if sole == p {
+			if banned {
+				return fmt.Errorf("reject piece %d from %s: assembled from its blocks, hash mismatch (peer banned)",
+					index, p.conn.RemoteAddr())
+			}
 			return fmt.Errorf("reject piece %d from %s: assembled from its blocks, hash mismatch",
 				index, p.conn.RemoteAddr())
 		}
-		// Several contributors: the bad block cannot be attributed,
-		// so nobody is punished; the piece is simply re-fetched.
+		// Several contributors (or resumed blocks): the bad
+		// block cannot be attributed, so nobody is punished;
+		// the piece is simply re-fetched.
 		return d.topUpBlocks(p)
 	}
 	had := n.st.Has(index)
 	if err := n.st.Put(index, assembled); err != nil {
-		return fmt.Errorf("reject piece %d from %s: %w", index, p.conn.RemoteAddr(), err)
+		// Verified above, so this is our store failing, not the
+		// sender's fault: never ban for it.
+		return fmt.Errorf("store piece %d from %s: %w", index, p.conn.RemoteAddr(), err)
 	}
 	losers := d.settlePiece(index, p)
 	for _, q := range losers {

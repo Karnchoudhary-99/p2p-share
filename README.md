@@ -94,6 +94,11 @@ missing until each peer can reassemble and verify the whole file.
 - [x] JSON output: `manifest`/`show`/`verify`/`check`/`magnet`/
       `keygen`/`sign` accept `-json` and print exactly one JSON
       document for scripts (spec: [docs/json-output.md](docs/json-output.md))
+- [x] Fuzzing: every untrusted-input parser (magnet links,
+      manifests from peers, wire frames, handshakes, gossiped
+      addresses, blocklists, tracker announces) has a fuzz target
+      held to never-panic + round-trip invariants
+      (spec: [docs/fuzzing.md](docs/fuzzing.md))
 - [ ] Self-review checklist + public flip
 
 ## Design notes

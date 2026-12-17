@@ -415,6 +415,16 @@ func connectSeedPeer(retryCtx, connCtx context.Context, out io.Writer, node *swa
 			fmt.Fprintf(out, "peer %s is blocklisted; not connecting\n", addr)
 			return
 		}
+		if errors.Is(err, swarm.ErrPeerBanned) || node.IsBanned(addr) {
+			// The peer was caught sending corrupt data (possibly
+			// on the connection that just ended) and is banned:
+			// retrying would only be refused, and spam the log
+			// every 5s until the ban expires. Say so once and
+			// stop; a restart, or the ban expiring and a fresh
+			// seed run, is the way back.
+			fmt.Fprintf(out, "peer %s is banned for sending corrupt data; not connecting\n", addr)
+			return
+		}
 		if retryCtx.Err() != nil {
 			return
 		}

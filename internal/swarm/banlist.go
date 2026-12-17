@@ -319,3 +319,11 @@ func (n *Node) rejectCorruptPiece(from *peer.Conn, index int) error {
 	}
 	return fmt.Errorf("reject piece %d from %s: hash mismatch", index, from.RemoteAddr())
 }
+
+// IsBanned reports whether addr (host:port) names an address
+// currently banned for sending corrupt data. Only IP literals
+// can be judged without dialling; a hostname returns false
+// here and is judged after it resolves, on the dial path.
+func (n *Node) IsBanned(addr string) bool {
+	return n.bans.isBannedHostPort(addr, time.Now())
+}

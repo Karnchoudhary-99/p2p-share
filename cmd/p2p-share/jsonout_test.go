@@ -234,3 +234,37 @@ func TestKeygenJSONNeverLeaksPrivateKey(t *testing.T) {
 		t.Fatalf("key file mode %v, want 0600", info.Mode().Perm())
 	}
 }
+
+func TestSignJSON(t *testing.T) {
+	dir := t.TempDir()
+	man := writeManifest(t, dir, "app.bin", bytes.Repeat([]byte("a"), 100), "64")
+	key := filepath.Join(dir, "pub.key")
+	var out bytes.Buffer
+	if err := run([]string{"keygen", "-json", "-o", key}, &out); err != nil {
+		t.Fatal(err)
+	}
+	var kg keygenResult
+	decodeOne(t, &out, &kg)
+
+	signed := filepath.Join(dir, "app.signed.json")
+	out.Reset()
+	if err := run([]string{"sign", "-json", "-key", key, "-o", signed, man}, &out); err != nil {
+		t.Fatal(err)
+	}
+	var res signResult
+	decodeOne(t, &out, &res)
+	if res.ManifestPath != signed || res.Signer != kg.PublicKey || res.Fingerprint != kg.Fingerprint || len(res.RootHash) != 64 {
+		t.Fatalf("result %+v vs keygen %+v", res, kg)
+	}
+	// Signing does not change the swarm: show -json on the signed
+	// copy reports the same root, now with the signer.
+	out.Reset()
+	if err := run([]string{"show", "-json", signed}, &out); err != nil {
+		t.Fatal(err)
+	}
+	var sum manifestSummary
+	decodeOne(t, &out, &sum)
+	if sum.RootHash != res.RootHash || !sum.Signed || sum.Signer != kg.PublicKey {
+		t.Fatalf("summary %+v", sum)
+	}
+}

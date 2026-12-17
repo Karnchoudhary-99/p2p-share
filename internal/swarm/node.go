@@ -129,6 +129,11 @@ type Node struct {
 	// blocklist.go), checked before the handshake in both
 	// directions.
 	blocked blockGuard
+
+	// bans is the registry of addresses caught sending corrupt
+	// data (see banlist.go), likewise checked before the
+	// handshake in both directions.
+	bans peerBans
 }
 
 // connState is the Node's view of one live connection for choking
@@ -171,7 +176,8 @@ func New(m *manifest.Manifest, st *store.Store) (*Node, error) {
 		keepAliveInterval: DefaultKeepAliveInterval,
 		choker:            newChoker(ChokeConfig{}),
 		acquired:          make(chan struct{}, 1),
-		inbound:           newConnLimiter(ConnectionLimits{})}, nil
+		inbound:           newConnLimiter(ConnectionLimits{}),
+		bans:              peerBans{duration: DefaultBanDuration}}, nil
 }
 
 // ConfigureChoking replaces the tit-for-tat policy parameters.

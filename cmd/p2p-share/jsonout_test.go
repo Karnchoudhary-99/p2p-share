@@ -1,0 +1,104 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// decodeOne parses out as exactly one JSON document: trailing human
+// text mixed into -json output must fail here, not in a user's
+// script.
+func decodeOne(t *testing.T, out *bytes.Buffer, v any) {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(out.Bytes()))
+	if err := dec.Decode(v); err != nil {
+		t.Fatalf("output is not JSON: %v\n%s", err, out.String())
+	}
+	if dec.More() {
+		t.Fatalf("output has trailing data after the JSON document:\n%s", out.String())
+	}
+}
+
+func writeManifest(t *testing.T, dir, name string, data []byte, pieceSize string) string {
+	t.Helper()
+	src := filepath.Join(dir, name)
+	if err := os.WriteFile(src, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	man := src + ".manifest.json"
+	var out bytes.Buffer
+	if err := run([]string{"manifest", "-piece-size", pieceSize, "-o", man, src}, &out); err != nil {
+		t.Fatal(err)
+	}
+	return man
+}
+
+func TestShowJSONSingleFile(t *testing.T) {
+	dir := t.TempDir()
+	man := writeManifest(t, dir, "hello.txt", bytes.Repeat([]byte("hello p2p\n"), 100), "64")
+	var out bytes.Buffer
+	if err := run([]string{"show", "-json", man}, &out); err != nil {
+		t.Fatal(err)
+	}
+	var sum manifestSummary
+	decodeOne(t, &out, &sum)
+	if sum.Name != "hello.txt" || sum.Size != 1000 || sum.PieceSize != 64 || sum.Pieces != 16 {
+		t.Fatalf("summary %+v", sum)
+	}
+	if len(sum.RootHash) != 64 || sum.MultiFile || sum.Signed || sum.Signer != "" || len(sum.Files) != 0 {
+		t.Fatalf("summary %+v", sum)
+	}
+	if !strings.HasPrefix(sum.Magnet, "magnet:?") || !strings.Contains(sum.Magnet, sum.RootHash) {
+		t.Fatalf("magnet %q", sum.Magnet)
+	}
+}
+
+func TestShowJSONTreeAndSigned(t *testing.T) {
+	dir := t.TempDir()
+	tree := filepath.Join(dir, "album")
+	os.MkdirAll(filepath.Join(tree, "disc1"), 0o755)
+	os.WriteFile(filepath.Join(tree, "disc1", "a.bin"), bytes.Repeat([]byte("a"), 100), 0o644)
+	os.WriteFile(filepath.Join(tree, "empty.txt"), nil, 0o644)
+	os.WriteFile(filepath.Join(tree, "notes.txt"), bytes.Repeat([]byte("n"), 10), 0o644)
+	key := filepath.Join(dir, "pub.key")
+	var out bytes.Buffer
+	if err := run([]string{"keygen", "-o", key}, &out); err != nil {
+		t.Fatal(err)
+	}
+	man := filepath.Join(dir, "album.manifest.json")
+	out.Reset()
+	if err := run([]string{"manifest", "-piece-size", "64", "-sign-key", key, "-o", man, tree}, &out); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := run([]string{"show", "-json", man}, &out); err != nil {
+		t.Fatal(err)
+	}
+	var sum manifestSummary
+	decodeOne(t, &out, &sum)
+	if !sum.MultiFile || !sum.Signed || len(sum.Signer) != 64 || sum.Fingerprint == "" {
+		t.Fatalf("summary %+v", sum)
+	}
+	if len(sum.Files) != 3 {
+		t.Fatalf("files %+v", sum.Files)
+	}
+	byPath := map[string]fileSummary{}
+	for _, f := range sum.Files {
+		byPath[f.Path] = f
+	}
+	a := byPath["disc1/a.bin"]
+	if a.FirstPiece == nil || *a.FirstPiece != 0 || a.LastPiece == nil || *a.LastPiece != 1 {
+		t.Fatalf("a.bin range %+v", a)
+	}
+	if e := byPath["empty.txt"]; e.FirstPiece != nil || e.LastPiece != nil {
+		t.Fatalf("empty file must have no piece range: %+v", e)
+	}
+	// The magnet in the summary pins the signer, like show's does.
+	if !strings.Contains(sum.Magnet, "x.pk="+sum.Signer) {
+		t.Fatalf("magnet %q does not pin signer", sum.Magnet)
+	}
+}

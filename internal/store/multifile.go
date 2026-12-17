@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -156,39 +157,44 @@ func (s *Store) assembleMulti(out string, files []manifest.FileEntry) error {
 		cache = map[int][]byte{i: data}
 		return data, nil
 	}
+	// Validate every path before writing anything, so a crafted
+	// manifest fails with the existing tree untouched instead of
+	// half-replaced.
 	for _, entry := range files {
 		if !manifest.SafeRelPath(entry.Path) {
 			return fmt.Errorf("unsafe file path %q in manifest", entry.Path)
 		}
+	}
+	for _, entry := range files {
 		dest := filepath.Join(out, filepath.FromSlash(entry.Path))
-		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-			return err
-		}
-		f, err := os.Create(dest)
+		// Each file is assembled beside its destination and
+		// renamed over it only once complete: a corrupt piece
+		// mid-tree leaves that file's previous contents intact
+		// and never truncates it. Files this assembly does not
+		// write are not touched, so selections merge into an
+		// existing tree. See docs/safe-output.md.
+		err := writeFileAtomic(dest, func(w io.Writer) error {
+			var written int64
+			for written < entry.Size {
+				pos := entry.Offset + written
+				idx := int(pos / s.m.PieceSize)
+				data, err := piece(idx)
+				if err != nil {
+					return err
+				}
+				start := pos - int64(idx)*s.m.PieceSize
+				end := int64(len(data))
+				if remain := entry.Size - written; end-start > remain {
+					end = start + remain
+				}
+				if _, err := w.Write(data[start:end]); err != nil {
+					return err
+				}
+				written += end - start
+			}
+			return nil
+		})
 		if err != nil {
-			return err
-		}
-		var written int64
-		for written < entry.Size {
-			pos := entry.Offset + written
-			idx := int(pos / s.m.PieceSize)
-			data, err := piece(idx)
-			if err != nil {
-				f.Close()
-				return err
-			}
-			start := pos - int64(idx)*s.m.PieceSize
-			end := int64(len(data))
-			if remain := entry.Size - written; end-start > remain {
-				end = start + remain
-			}
-			if _, err := f.Write(data[start:end]); err != nil {
-				f.Close()
-				return err
-			}
-			written += end - start
-		}
-		if err := f.Close(); err != nil {
 			return err
 		}
 	}

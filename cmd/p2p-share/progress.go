@@ -104,3 +104,16 @@ func humanETA(d time.Duration) string {
 	total := int(d.Round(time.Minute) / time.Minute)
 	return fmt.Sprintf("%dh%02dm", total/60, total%60)
 }
+
+// finish ends the progress line with a newline if one was ever
+// printed, so the summary that follows starts on its own line.
+// Quiet (or a download that reported nothing) prints nothing —
+// no stray blank line in scripted output.
+func (r *progressReporter) finish() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.printed && !r.quiet {
+		fmt.Fprintln(r.out)
+		r.printed = false
+	}
+}

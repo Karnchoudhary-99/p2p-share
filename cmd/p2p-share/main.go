@@ -789,6 +789,7 @@ func cmdGet(args []string, out io.Writer) error {
 	noBlocks := fs.Bool("no-blocks", false, "fetch whole pieces only, never block requests (cannot fetch pieces over 16 MiB)")
 	noPartialResume := fs.Bool("no-partial-resume", false, "do not persist/resume half-fetched pieces; an interrupted get re-fetches their blocks")
 	maxPeers := fs.Int("max-peers", 0, "cap on peers dialled in total, including peer-exchange discoveries (default 50)")
+	quiet := fs.Bool("quiet", false, "suppress the progress line (for scripts and redirected output); the final summary still prints")
 	var trustedKeys repeatFlag
 	fs.Var(&trustedKeys, "trusted-key", "publisher public key (hex) the manifest must be signed by (repeatable); a magnet link's x.pk pin is always enforced")
 	seedAfter := fs.Bool("seed-after", false, "keep seeding after the download completes, until -until-ratio/-seed-time or Ctrl-C (listens on -listen, default :6881)")
@@ -800,7 +801,7 @@ func cmdGet(args []string, out io.Writer) error {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url ...] [-dht host:port ...] [-dht-known file] [-webseed url ...] [-only path ...] [-sequential] [-listen host:port] [-no-pex] [-max-peers n] [-trusted-key hex ...] [-seed-after [-until-ratio n] [-seed-time d]] [-max-inbound n] [-max-inbound-per-ip n] [-blocklist file] [-ban-corrupt d] [-o out] [-dir pieces] <manifest.json|magnet-link>")
+		return fmt.Errorf("usage: p2p-share get [-peer host:port ...] [-tracker url ...] [-dht host:port ...] [-dht-known file] [-webseed url ...] [-only path ...] [-sequential] [-listen host:port] [-no-pex] [-max-peers n] [-quiet] [-trusted-key hex ...] [-seed-after [-until-ratio n] [-seed-time d]] [-max-inbound n] [-max-inbound-per-ip n] [-blocklist file] [-ban-corrupt d] [-o out] [-dir pieces] <manifest.json|magnet-link>")
 	}
 	if *maxPeers < 0 {
 		return fmt.Errorf("-max-peers must not be negative")
@@ -986,7 +987,7 @@ func cmdGet(args []string, out io.Writer) error {
 		start := time.Now()
 		// Progress: pieces, percent, bytes, smoothed speed and
 		// ETA on one throttled line (see progress.go).
-		reporter := newProgressReporter(out, false)
+		reporter := newProgressReporter(out, *quiet)
 		err := node.Download(ctx, peers, swarm.DownloadOptions{
 			RequestTimeout:  *requestTimeout,
 			NoEndgame:       *noEndgame,
@@ -999,7 +1000,7 @@ func cmdGet(args []string, out io.Writer) error {
 			MaxPeers:        *maxPeers,
 			OnProgress:      reporter.report,
 		})
-		fmt.Fprintln(out)
+		reporter.finish()
 		if err != nil {
 			// A download that failed because every peer was
 			// blocklisted should say so, not just fail.

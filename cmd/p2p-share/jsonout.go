@@ -111,3 +111,21 @@ type magnetResult struct {
 	WebSeeds   []string `json:"web_seeds"`
 	TrustedKey string   `json:"trusted_key,omitempty"`
 }
+
+// keygenResult is the -json shape of keygen. It names where the
+// private key was written and carries only public material: the
+// private seed itself never appears in output, JSON or otherwise,
+// so captured logs cannot leak the publisher identity.
+type keygenResult struct {
+	PrivateKeyPath string `json:"private_key_path"`
+	PublicKey      string `json:"public_key"`
+	Fingerprint    string `json:"fingerprint"`
+}
+
+// signResult is the -json shape of sign.
+type signResult struct {
+	ManifestPath string `json:"manifest_path"`
+	RootHash     string `json:"root_hash"`
+	Signer       string `json:"signer"`
+	Fingerprint  string `json:"fingerprint"`
+}

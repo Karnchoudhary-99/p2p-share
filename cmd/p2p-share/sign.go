@@ -21,11 +21,12 @@ import (
 func cmdKeygen(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("keygen", flag.ContinueOnError)
 	output := fs.String("o", "p2p-share.key", "private key file to create")
+	asJSON := fs.Bool("json", false, "print the public key and key path as JSON (never the private key)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 {
-		return fmt.Errorf("usage: p2p-share keygen [-o keyfile]")
+		return fmt.Errorf("usage: p2p-share keygen [-o keyfile] [-json]")
 	}
 	pub, priv, err := manifest.GenerateKey()
 	if err != nil {
@@ -44,6 +45,13 @@ func cmdKeygen(args []string, out io.Writer) error {
 	}
 	if err := f.Close(); err != nil {
 		return err
+	}
+	if *asJSON {
+		return writeJSON(out, keygenResult{
+			PrivateKeyPath: *output,
+			PublicKey:      hex.EncodeToString(pub),
+			Fingerprint:    manifest.Fingerprint(pub),
+		})
 	}
 	fmt.Fprintf(out, "private key written to %s (keep it secret; anyone holding it can sign as you)\n", *output)
 	fmt.Fprintf(out, "public key: %s\n", hex.EncodeToString(pub))

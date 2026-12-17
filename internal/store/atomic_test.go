@@ -127,3 +127,65 @@ func TestAssembleReplacesSymlinkNotTarget(t *testing.T) {
 		t.Fatal("assembled bytes differ")
 	}
 }
+
+// Tree assembly is atomic per file: a corrupt piece fails the
+// file it feeds without truncating that file's previous contents,
+// and files the assembly does not write — unrelated files already
+// in the tree — survive untouched.
+func TestAssembleTreeFailurePreservesFiles(t *testing.T) {
+	root, m, files := multiFixture(t)
+	st, err := Open(filepath.Join(t.TempDir(), "pieces"), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ImportPath(root); err != nil {
+		t.Fatal(err)
+	}
+	// Corrupt the last piece on disk (feeds sub/b.txt).
+	last := len(m.Pieces) - 1
+	raw, err := os.ReadFile(st.piecePath(last))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range raw {
+		raw[i] ^= 0xff
+	}
+	if err := os.WriteFile(st.piecePath(last), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out := filepath.Join(t.TempDir(), "downloaded")
+	sentinel := []byte("old b, keep me")
+	if err := os.MkdirAll(filepath.Join(out, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(out, "sub", "b.txt"), sentinel, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unrelated := []byte("not part of the swarm")
+	if err := os.WriteFile(filepath.Join(out, "notes.txt"), unrelated, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.Assemble(out); err == nil {
+		t.Fatal("assembled tree from a corrupt piece")
+	}
+	got, _ := os.ReadFile(filepath.Join(out, "sub", "b.txt"))
+	if !bytes.Equal(got, sentinel) {
+		t.Fatalf("failing file truncated or replaced: %q", got)
+	}
+	got, _ = os.ReadFile(filepath.Join(out, "notes.txt"))
+	if !bytes.Equal(got, unrelated) {
+		t.Fatalf("unrelated file touched: %q", got)
+	}
+	// Files assembled before the failure are complete, not partial.
+	got, _ = os.ReadFile(filepath.Join(out, "a.txt"))
+	if !bytes.Equal(got, files["a.txt"]) {
+		t.Fatalf("a.txt = %q, want complete %q", got, files["a.txt"])
+	}
+	for _, dir := range []string{out, filepath.Join(out, "sub")} {
+		if litter := tempLitter(t, dir); len(litter) > 0 {
+			t.Fatalf("temporary files left in %s: %v", dir, litter)
+		}
+	}
+}

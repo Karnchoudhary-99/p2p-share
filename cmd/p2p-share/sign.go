@@ -67,11 +67,12 @@ func cmdSign(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("sign", flag.ContinueOnError)
 	keyFile := fs.String("key", "", "publisher private key file (from keygen)")
 	output := fs.String("o", "", "output manifest path (default: sign in place)")
+	asJSON := fs.Bool("json", false, "print the signing result as JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 || *keyFile == "" {
-		return fmt.Errorf("usage: p2p-share sign -key keyfile [-o out.json] <manifest.json>")
+		return fmt.Errorf("usage: p2p-share sign -key keyfile [-o out.json] [-json] <manifest.json>")
 	}
 	priv, err := loadPrivateKey(*keyFile)
 	if err != nil {
@@ -90,6 +91,12 @@ func cmdSign(args []string, out io.Writer) error {
 	}
 	if err := m.Save(dest); err != nil {
 		return err
+	}
+	if *asJSON {
+		return writeJSON(out, signResult{
+			ManifestPath: dest, RootHash: m.RootHash,
+			Signer: m.SignerPublicKey(), Fingerprint: m.SignerFingerprint(),
+		})
 	}
 	fmt.Fprintf(out, "signed %s (root %s)\nsigner: %s\nfingerprint: %s\n",
 		dest, m.RootHash, m.SignerPublicKey(), m.SignerFingerprint())

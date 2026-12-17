@@ -84,18 +84,23 @@ func formatProgress(p swarm.Progress, rate float64, eta time.Duration, ok bool) 
 // sub-second ETA on an incomplete download is "<1s", not "0s" —
 // zero means done.
 func humanETA(d time.Duration) string {
-	switch {
-	case d <= 0:
+	if d <= 0 {
 		return "0s"
-	case d < time.Second:
-		return "<1s"
-	case d < time.Minute:
-		return fmt.Sprintf("%ds", int(d.Round(time.Second)/time.Second))
-	case d < time.Hour:
-		total := int(d.Round(time.Second) / time.Second)
-		return fmt.Sprintf("%dm%02ds", total/60, total%60)
-	default:
-		total := int(d.Round(time.Minute) / time.Minute)
-		return fmt.Sprintf("%dh%02dm", total/60, total%60)
 	}
+	if d < time.Second {
+		return "<1s"
+	}
+	// Round first, then choose the unit: 59.6s is "1m00s", never
+	// "60s", and 59m40s is "1h00m", never "60m00s".
+	if d < time.Hour {
+		total := int(d.Round(time.Second) / time.Second)
+		if total < 60 {
+			return fmt.Sprintf("%ds", total)
+		}
+		if total < 3600 {
+			return fmt.Sprintf("%dm%02ds", total/60, total%60)
+		}
+	}
+	total := int(d.Round(time.Minute) / time.Minute)
+	return fmt.Sprintf("%dh%02dm", total/60, total%60)
 }

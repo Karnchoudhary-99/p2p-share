@@ -86,6 +86,11 @@ missing until each peer can reassemble and verify the whole file.
 - [x] Download progress: exact bytes, percent, smoothed speed
       and ETA on one throttled line; `-quiet` for scripts
       (spec: [docs/progress.md](docs/progress.md))
+- [x] Safe output: `get` refuses to overwrite an existing path
+      that is not already exactly the expected content (`-force`
+      overrides), checked before downloading; assembly is atomic
+      per file, so a failure never truncates a previous output
+      (spec: [docs/safe-output.md](docs/safe-output.md))
 - [ ] Self-review checklist + public flip
 
 ## Design notes
@@ -263,6 +268,16 @@ missing until each peer can reassemble and verify the whole file.
   exactly), resumed pieces never inflate the speed, and an
   unmeasurable rate shows `--/s ETA --` rather than a fabricated
   zero. `-quiet` drops the line for scripts; the summary stays.
+- The output path is the user's, not the downloader's
+  ([docs/safe-output.md](docs/safe-output.md)): before contacting
+  any peer, `get` proves an existing output is already exactly
+  the expected content — piece hashes for a file, byte comparison
+  against held pieces for a tree — or refuses and names the
+  clash; `-force` is the explicit override, `-o` the detour.
+  Assembly writes a temporary sibling and renames it over the
+  destination only once complete, per file for trees, so a piece
+  corrupt on disk fails without truncating what was there.
+  Unrelated files in an output tree are never touched.
 - The wire protocol ([docs/protocol.md](docs/protocol.md)) pins each
   connection to one manifest root hash in the handshake, frames every
   message with a length prefix (zero length = keep-alive), caps

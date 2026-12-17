@@ -96,3 +96,18 @@ type verifyResult struct {
 	RootHash string `json:"root_hash"`
 	Error    string `json:"error,omitempty"`
 }
+
+// magnetResult is the -json shape of magnet: the link plus the
+// hints exactly as embedded in it (parsed back out of the built
+// link, so deduplication and validation are already applied).
+// Lists are [] when empty, never null; TrustedKey is present only
+// when the manifest is signed and the link pins its signer.
+type magnetResult struct {
+	Magnet     string   `json:"magnet"`
+	RootHash   string   `json:"root_hash"`
+	Name       string   `json:"name,omitempty"`
+	Trackers   []string `json:"trackers"`
+	Peers      []string `json:"peers"`
+	WebSeeds   []string `json:"web_seeds"`
+	TrustedKey string   `json:"trusted_key,omitempty"`
+}

@@ -127,11 +127,12 @@ func cmdMagnet(args []string, out io.Writer) error {
 	fs.Var(&trackers, "tracker", "tracker base URL to embed as a hint (repeatable)")
 	fs.Var(&peers, "peer", "peer address host:port to embed as a hint (repeatable)")
 	fs.Var(&webSeeds, "webseed", "http(s) URL hosting the file/stream to embed as a hint (repeatable)")
+	asJSON := fs.Bool("json", false, "print the link and its embedded hints as JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: p2p-share magnet [-tracker url ...] [-peer host:port ...] [-webseed url ...] <manifest.json>")
+		return fmt.Errorf("usage: p2p-share magnet [-tracker url ...] [-peer host:port ...] [-webseed url ...] [-json] <manifest.json>")
 	}
 	m, err := manifest.Load(fs.Arg(0))
 	if err != nil {
@@ -140,6 +141,19 @@ func cmdMagnet(args []string, out io.Writer) error {
 	link, err := magnet.FromManifestWithHints(m, trackers, peers, webSeeds)
 	if err != nil {
 		return err
+	}
+	if *asJSON {
+		// Report the hints as embedded, not as typed: parse the
+		// built link back so dedupe/escaping are already settled.
+		parsed, err := magnet.Parse(link.String())
+		if err != nil {
+			return err
+		}
+		return writeJSON(out, magnetResult{
+			Magnet: link.String(), RootHash: parsed.RootHash, Name: parsed.Name,
+			Trackers: orEmpty(parsed.Trackers), Peers: orEmpty(parsed.Peers),
+			WebSeeds: orEmpty(parsed.WebSeeds), TrustedKey: parsed.TrustedKey,
+		})
 	}
 	fmt.Fprintln(out, link)
 	return nil

@@ -270,5 +270,11 @@ func dedupe(in []string) []string {
 		seen[s] = true
 		out = append(out, s)
 	}
+	if len(out) == 0 {
+		// All values were empty (e.g. a bare "&tr"): report no
+		// hints as nil, same as an absent parameter, so a parsed
+		// link equals its String -> Parse round trip.
+		return nil
+	}
 	return out
 }

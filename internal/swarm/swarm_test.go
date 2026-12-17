@@ -188,9 +188,20 @@ func TestDownloadFailsWithoutUsablePeers(t *testing.T) {
 // simulated.
 func fakePeer(t *testing.T, m *manifest.Manifest, onRequest func(c *peer.Conn, index int) error) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	return fakePeerOn(t, "127.0.0.1:0", m, onRequest)
+}
+
+// fakePeerOn is fakePeer bound to a specific listen address, for
+// tests that need the fake on a different IP than the honest
+// peer (peer bans key on IP, so a corrupt fake sharing
+// 127.0.0.1 with the seeder would ban the seeder's address
+// too). It skips the test when the address cannot be bound
+// (127.0.0.2 is loopback on Linux but not everywhere).
+func fakePeerOn(t *testing.T, listen string, m *manifest.Manifest, onRequest func(c *peer.Conn, index int) error) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", listen)
 	if err != nil {
-		t.Fatal(err)
+		t.Skipf("cannot listen on %s: %v", listen, err)
 	}
 	t.Cleanup(func() { ln.Close() })
 	go func() {
@@ -252,6 +263,11 @@ func TestCorruptPeerDroppedGoodPeerCompletes(t *testing.T) {
 	m, src := fixtureManifest(t, data, 64)
 	seeder := fixtureNode(t, m, src, nil)
 	leecher := fixtureNode(t, m, src, func(int) bool { return false })
+	// Bans off: corrupt and honest share 127.0.0.1 here, and a
+	// ban would refuse the honest peer's dial too (the
+	// documented shared-address cost). This test is about
+	// dropping and completing; bans have their own tests.
+	leecher.ConfigurePeerBans(0)
 
 	corrupt := fakePeer(t, m, func(c *peer.Conn, index int) error {
 		// Right length, wrong bytes: the hash check must reject it

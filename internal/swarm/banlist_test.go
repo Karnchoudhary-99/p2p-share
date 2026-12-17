@@ -326,12 +326,11 @@ func TestCorruptPieceBansSenderDuringDownload(t *testing.T) {
 	seeder := fixtureNode(t, m, src, nil)
 	leecher := fixtureNode(t, m, src, func(int) bool { return false })
 
-	corrupt := fakePeer(t, m, func(c *peer.Conn, index int) error {
+	// The corrupt peer sits on 127.0.0.2 so its ban does not
+	// refuse the honest seeder's dial from the same address.
+	corrupt := fakePeerOn(t, "127.0.0.2:0", m, func(c *peer.Conn, index int) error {
 		return c.SendPiece(index, bytes.Repeat([]byte{0xee}, int(m.Pieces[index].Length)))
 	})
-	// The honest seeder is already connected when the ban lands
-	// (same loopback address, different peer ID), so the
-	// download still completes; the corrupt sender is banned.
 	mustDownload(t, leecher, corrupt, serve(t, seeder))
 	assembleAndCheck(t, leecher, data)
 	active, banned, _, _ := leecher.bans.snapshot(time.Now())
@@ -339,10 +338,12 @@ func TestCorruptPieceBansSenderDuringDownload(t *testing.T) {
 		t.Fatalf("bans active=%d imposed=%d, want 1/1", active, banned)
 	}
 	// A fresh dial to the banned address is refused before the
-	// handshake, even though the honest seeder shares it: that
-	// is the documented NAT collateral of an IP ban.
+	// handshake.
 	if err := leecher.Connect(context.Background(), corrupt); !errors.Is(err, ErrPeerBanned) {
 		t.Fatalf("Connect after ban err = %v, want ErrPeerBanned", err)
+	}
+	if leecher.IsBanned("127.0.0.1:6881") {
+		t.Fatal("honest seeder's address banned by the corrupt peer's ban")
 	}
 }
 

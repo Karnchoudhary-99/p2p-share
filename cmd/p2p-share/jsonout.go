@@ -83,3 +83,16 @@ func summarizeManifest(m *manifest.Manifest) manifestSummary {
 	}
 	return sum
 }
+
+// verifyResult is the -json shape of verify. It is printed on
+// failure too (ok:false, error naming the first bad piece), and the
+// command still exits non-zero: scripts get the detail on stdout
+// and the verdict in the exit code, like check -json.
+type verifyResult struct {
+	OK       bool   `json:"ok"`
+	Name     string `json:"name"`
+	Path     string `json:"path"`
+	Pieces   int    `json:"pieces"`
+	RootHash string `json:"root_hash"`
+	Error    string `json:"error,omitempty"`
+}

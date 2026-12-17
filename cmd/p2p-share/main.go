@@ -185,17 +185,34 @@ func cmdShow(args []string, out io.Writer) error {
 	return nil
 }
 
-// verify <manifest.json> <file|dir> checks every piece in place.
+// verify [-json] <manifest.json> <file|dir> checks every piece in
+// place.
 func cmdVerify(args []string, out io.Writer) error {
-	if len(args) != 2 {
-		return fmt.Errorf("usage: p2p-share verify <manifest.json> <file|dir>")
+	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "print the result as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
 	}
-	m, err := manifest.Load(args[0])
+	if fs.NArg() != 2 {
+		return fmt.Errorf("usage: p2p-share verify [-json] <manifest.json> <file|dir>")
+	}
+	m, err := manifest.Load(fs.Arg(0))
 	if err != nil {
 		return err
 	}
-	if err := m.VerifyPath(args[1]); err != nil {
+	res := verifyResult{Name: m.Name, Path: fs.Arg(1), Pieces: len(m.Pieces), RootHash: m.RootHash}
+	if err := m.VerifyPath(fs.Arg(1)); err != nil {
+		if *asJSON {
+			res.Error = err.Error()
+			if jerr := writeJSON(out, res); jerr != nil {
+				return jerr
+			}
+		}
 		return err
+	}
+	res.OK = true
+	if *asJSON {
+		return writeJSON(out, res)
 	}
 	fmt.Fprintf(out, "ok: %d pieces verified, root %s\n", len(m.Pieces), m.RootHash)
 	return nil

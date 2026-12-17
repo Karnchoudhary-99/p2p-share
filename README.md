@@ -78,6 +78,11 @@ missing until each peer can reassemble and verify the whole file.
 - [x] IP blocklist: `-blocklist file` of addresses, networks and
       ranges (with `!` allow exceptions) refused before the
       handshake in both directions (spec: [docs/blocklist.md](docs/blocklist.md))
+- [x] Peer bans: an address caught sending a piece that fails
+      its hash is banned by IP for an hour (`-ban-corrupt` tunes
+      or disables it), refused before the handshake in both
+      directions and kept out of peer exchange
+      (spec: [docs/peer-bans.md](docs/peer-bans.md))
 - [ ] Self-review checklist + public flip
 
 ## Design notes
@@ -236,6 +241,18 @@ missing until each peer can reassemble and verify the whole file.
   hostname resolving into a blocked network is closed before the
   handshake), magnet manifest fetch included. A malformed list
   fails startup naming the line, and summaries count refusals.
+- Corruption is proof, and proof has a memory
+  ([docs/peer-bans.md](docs/peer-bans.md)): a peer caught sending
+  a piece that fails its hash — requested, unsolicited, a corrupt
+  duplicate, or a block assembly it alone contributed — is banned
+  by IP for an hour (`-ban-corrupt`, `0` disables), refused
+  pre-handshake inbound and outbound however its address was
+  learned, and purged from peer exchange so re-gossip cannot
+  launder it back in. Timeouts and protocol errors only drop;
+  multi-contributor assemblies ban nobody, since the bad block
+  cannot be attributed. Honest peers behind the same NAT address
+  keep live connections but share the refusal until expiry —
+  the stated cost of an IP ban.
 - The wire protocol ([docs/protocol.md](docs/protocol.md)) pins each
   connection to one manifest root hash in the handshake, frames every
   message with a length prefix (zero length = keep-alive), caps
@@ -310,6 +327,7 @@ bash examples/demo-seed-goals.sh
 bash examples/demo-multi-tracker.sh
 bash examples/demo-connection-limits.sh
 bash examples/demo-blocklist.sh
+bash examples/demo-peer-bans.sh
 
 # Or fetch in order, start of the file first (preview/streaming):
 go run ./cmd/p2p-share get -peer 127.0.0.1:6881 -sequential -o hello-copy.txt examples/hello.manifest.json
@@ -330,6 +348,10 @@ go run ./cmd/p2p-share seed -max-inbound 10 -max-inbound-per-ip 3 examples/hello
 # Refuse whole addresses/networks in both directions (!addr = exception):
 go run ./cmd/p2p-share seed -blocklist blocked.txt examples/hello.manifest.json examples/hello.txt
 go run ./cmd/p2p-share get -blocklist blocked.txt -peer 127.0.0.1:6881 -o hello-copy.txt examples/hello.manifest.json
+
+# Corrupt senders are banned by IP for 1h by default; tune or disable:
+go run ./cmd/p2p-share get -ban-corrupt 15m -peer 127.0.0.1:6881 -o hello-copy.txt examples/hello.manifest.json
+go run ./cmd/p2p-share seed -ban-corrupt 0 examples/hello.manifest.json examples/hello.txt
 
 # Deep-check the local piece store; -repair removes proven-bad files:
 go run ./cmd/p2p-share check examples/hello.manifest.json

@@ -1,6 +1,8 @@
 package swarm
 
 import (
+	"context"
+	"sync"
 	"testing"
 	"time"
 )
@@ -134,5 +136,82 @@ func TestProgressTrackerComplete(t *testing.T) {
 	_, eta, ok = tr2.Observe(t0.Add(time.Second), Progress{Have: 4, Total: 4, BytesHave: 1000, BytesTotal: 1000})
 	if !ok || eta != 0 {
 		t.Fatalf("final eta=%v ok=%v, want 0, true", eta, ok)
+	}
+}
+
+func TestDownloadProgressBytesExact(t *testing.T) {
+	data := fixtureData(1000) // 16 pieces of 64, last piece 40 bytes
+	m, src := fixtureManifest(t, data, 64)
+	seeder := fixtureNode(t, m, src, nil)
+	leecher := fixtureNode(t, m, src, func(int) bool { return false })
+
+	var mu sync.Mutex
+	var snaps []Progress
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	err := leecher.Download(ctx, []string{serve(t, seeder)}, DownloadOptions{
+		OnProgress: func(p Progress) {
+			mu.Lock()
+			snaps = append(snaps, p)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snaps) != len(m.Pieces) {
+		t.Fatalf("progress called %d times, want %d", len(snaps), len(m.Pieces))
+	}
+	var prev int64
+	for i, p := range snaps {
+		if p.Total != len(m.Pieces) || p.BytesTotal != int64(len(data)) {
+			t.Fatalf("snap %d totals = %d pieces / %d bytes, want %d / %d",
+				i, p.Total, p.BytesTotal, len(m.Pieces), len(data))
+		}
+		if p.BytesHave <= prev {
+			t.Fatalf("snap %d BytesHave = %d, not above previous %d", i, p.BytesHave, prev)
+		}
+		// Each step adds exactly one piece's manifest length:
+		// 64, or 40 for the short final piece — never an estimate.
+		if step := p.BytesHave - prev; step != 64 && step != 40 {
+			t.Fatalf("snap %d step = %d bytes, want a piece length (64 or 40)", i, step)
+		}
+		prev = p.BytesHave
+	}
+	last := snaps[len(snaps)-1]
+	if !last.Complete() || last.BytesHave != int64(len(data)) || last.Percent() != 100 {
+		t.Fatalf("final snapshot = %+v, want complete at %d bytes", last, len(data))
+	}
+}
+
+func TestDownloadProgressSelectiveBytes(t *testing.T) {
+	data := fixtureData(1000)
+	m, src := fixtureManifest(t, data, 64)
+	seeder := fixtureNode(t, m, src, nil)
+	leecher := fixtureNode(t, m, src, func(int) bool { return false })
+
+	var mu sync.Mutex
+	var snaps []Progress
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	// Want only the first (64 B) and last (40 B) pieces: progress
+	// totals must describe that subset, not the whole file.
+	err := leecher.Download(ctx, []string{serve(t, seeder)}, DownloadOptions{
+		Wanted: []int{0, len(m.Pieces) - 1},
+		OnProgress: func(p Progress) {
+			mu.Lock()
+			snaps = append(snaps, p)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snaps) != 2 {
+		t.Fatalf("progress called %d times, want 2", len(snaps))
+	}
+	last := snaps[len(snaps)-1]
+	if last.Total != 2 || last.BytesTotal != 104 || last.BytesHave != 104 || !last.Complete() {
+		t.Fatalf("final snapshot = %+v, want 2 pieces / 104 of 104 bytes", last)
 	}
 }

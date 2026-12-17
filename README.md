@@ -99,6 +99,9 @@ missing until each peer can reassemble and verify the whole file.
       addresses, blocklists, tracker announces) has a fuzz target
       held to never-panic + round-trip invariants
       (spec: [docs/fuzzing.md](docs/fuzzing.md))
+- [x] Version command: `version` (also `-version`/`--version`)
+      prints the release version, source commit and toolchain;
+      `-json` like the other reporting commands
 - [ ] Self-review checklist + public flip
 
 ## Design notes

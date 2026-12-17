@@ -12,6 +12,7 @@ p2p-share check    [-json] [-dir pieces] [-repair] <manifest.json>
 p2p-share magnet   [-json] [-tracker url] [-peer host:port] [-webseed url] <manifest.json>
 p2p-share keygen   [-json] [-o keyfile]
 p2p-share sign     [-json] -key keyfile [-o out.json] <manifest.json>
+p2p-share version  [-json]
 ```
 
 `seed` and `get` are long-running transfers with progress output;
@@ -81,6 +82,11 @@ swarm as the unsigned one.
 
 `check`: `{"audit": {...}}`, plus `repair` and `after` when
 `-repair` ran (see [store-check.md](store-check.md)).
+
+`version`: `{version, go_version, os, arch}`, plus `commit`,
+`build_time` and `modified` when the toolchain embedded VCS
+stamps. `version` is the release stamp, the module version for
+`go install` builds, or `dev`.
 
 ## Example
 

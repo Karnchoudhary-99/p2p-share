@@ -999,9 +999,9 @@ func cmdGet(args []string, out io.Writer) error {
 			Wanted:          wanted,
 			WebSeeds:        webSeeds,
 			MaxPeers:        *maxPeers,
-			OnProgress: func(have, total int) {
+			OnProgress: func(p swarm.Progress) {
 				progressMu.Lock()
-				fmt.Fprintf(out, "\r%d/%d pieces", have, total)
+				fmt.Fprintf(out, "\r%d/%d pieces", p.Have, p.Total)
 				progressMu.Unlock()
 			},
 		})

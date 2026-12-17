@@ -43,7 +43,7 @@ func TestDownloadFromWebSeedOnly(t *testing.T) {
 	defer cancel()
 	err := leecher.Download(ctx, nil, DownloadOptions{
 		WebSeeds: []string{srv.URL + "/data.bin"},
-		OnProgress: func(have, total int) {
+		OnProgress: func(p Progress) {
 			mu.Lock()
 			progress++
 			mu.Unlock()

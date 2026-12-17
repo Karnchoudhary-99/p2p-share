@@ -111,7 +111,7 @@ func TestDownloadFromSeeder(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	err := leecher.Download(ctx, []string{serve(t, seeder)}, DownloadOptions{
-		OnProgress: func(have, total int) { progress = append(progress, [2]int{have, total}) },
+		OnProgress: func(p Progress) { progress = append(progress, [2]int{p.Have, p.Total}) },
 	})
 	if err != nil {
 		t.Fatal(err)

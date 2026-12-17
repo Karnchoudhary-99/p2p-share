@@ -116,10 +116,10 @@ type DownloadOptions struct {
 	// store and resumes from it (see docs/partial-resume.md).
 	NoPartialResume bool
 	// OnProgress, if set, is called after each newly stored wanted
-	// piece with the held and total wanted piece counts. It is
-	// called from peer goroutines and must be safe for concurrent
-	// use.
-	OnProgress func(have, total int)
+	// piece with a snapshot of the wanted set (pieces and exact
+	// bytes; see Progress). It is called from peer and web-seed
+	// goroutines and must be safe for concurrent use.
+	OnProgress func(Progress)
 }
 
 func (o DownloadOptions) withDefaults() DownloadOptions {
@@ -279,6 +279,34 @@ func (d *download) missing() []int { return d.node.st.MissingPieces(d.wanted) }
 func (d *download) complete() bool { return d.node.st.HasAll(d.wanted) }
 
 func (d *download) have() int { return len(d.wanted) - len(d.missing()) }
+
+// progress snapshots the wanted set in pieces and exact bytes:
+// bytes held is the wanted total minus the missing pieces'
+// manifest lengths, so the short final piece counts for what it
+// is, not a full piece size.
+func (d *download) progress() Progress {
+	missing := d.missing()
+	p := Progress{Have: len(d.wanted) - len(missing), Total: len(d.wanted)}
+	for _, i := range d.wanted {
+		p.BytesTotal += d.node.m.Pieces[i].Length
+	}
+	p.BytesHave = p.BytesTotal
+	for _, i := range missing {
+		p.BytesHave -= d.node.m.Pieces[i].Length
+	}
+	return p
+}
+
+// reportProgress fires OnProgress for a newly stored piece. Every
+// arrival path (whole piece, assembled blocks, web seed) goes
+// through here so the snapshot semantics cannot drift apart.
+// Unwanted pieces (served to others, never requested) do not move
+// the wanted set and do not report.
+func (d *download) reportProgress(index int) {
+	if d.opts.OnProgress != nil && d.wantedSet[index] {
+		d.opts.OnProgress(d.progress())
+	}
+}
 
 // normaliseWanted validates a Wanted option against the manifest
 // and returns it sorted and de-duplicated. Nil expands to every
@@ -809,9 +837,7 @@ func (d *download) handle(ctx context.Context, p *dlPeer, msg *peer.Message) err
 		if !had {
 			n.broadcastHave(index, p.conn)
 			n.notifyAcquired()
-			if d.opts.OnProgress != nil && d.wantedSet[index] {
-				d.opts.OnProgress(d.have(), len(d.wanted))
-			}
+			d.reportProgress(index)
 		}
 		return nil
 

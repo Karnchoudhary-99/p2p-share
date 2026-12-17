@@ -215,3 +215,26 @@ func TestDownloadProgressSelectiveBytes(t *testing.T) {
 		t.Fatalf("final snapshot = %+v, want 2 pieces / 104 of 104 bytes", last)
 	}
 }
+
+func TestProgressTrackerFirstRateNeedsAWindow(t *testing.T) {
+	var tr ProgressTracker
+	t0 := time.Unix(1000, 0)
+	snap := func(have int64) Progress {
+		return Progress{Have: int(have / 16384), Total: 100, BytesHave: have, BytesTotal: 1638400}
+	}
+	tr.Observe(t0, snap(16384))
+	// A second piece 2 ms later is a pipeline burst, not
+	// 8 MiB/s: no rate is reported yet.
+	if _, _, ok := tr.Observe(t0.Add(2*time.Millisecond), snap(32768)); ok {
+		t.Fatal("burst second snapshot reported a rate")
+	}
+	// By 500 ms, 4 pieces (65536 bytes since the baseline piece)
+	// over the window is the honest first rate.
+	rate, _, ok := tr.Observe(t0.Add(500*time.Millisecond), snap(81920))
+	if !ok {
+		t.Fatal("no rate after the measuring window")
+	}
+	if want := float64(65536) / 0.5; rate != want {
+		t.Fatalf("first rate = %v, want window average %v", rate, want)
+	}
+}

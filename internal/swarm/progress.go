@@ -53,6 +53,16 @@ func (p Progress) BytesMissing() int64 {
 // between pieces.
 const progressTau = 5 * time.Second
 
+// minRateWindow is how long the tracker measures before it first
+// reports a rate. Pieces land in bursts (a pipeline of requests
+// completing together), so the gap between the first two
+// snapshots says nothing about speed: two pieces 2 ms apart are
+// not an 8 MiB/s download, and seeding the average with that
+// fantasy would take the whole time constant to wash out. The
+// first rate is therefore the plain average over at least this
+// window; smoothing takes over from there.
+const minRateWindow = 500 * time.Millisecond
+
 // ProgressTracker turns a stream of Progress snapshots into a
 // smoothed download rate and an ETA. It is safe for concurrent
 // use: OnProgress fires from peer and web-seed goroutines.
@@ -62,12 +72,14 @@ const progressTau = 5 * time.Second
 // report a fantasy rate (and a near-zero ETA) for the first
 // seconds of every resume.
 type ProgressTracker struct {
-	mu        sync.Mutex
-	started   bool
-	last      time.Time
-	lastBytes int64
-	rate      float64 // bytes per second, exponentially smoothed
-	hasRate   bool
+	mu         sync.Mutex
+	started    bool
+	start      time.Time // baseline snapshot: rate window anchor
+	startBytes int64
+	last       time.Time
+	lastBytes  int64
+	rate       float64 // bytes per second, exponentially smoothed
+	hasRate    bool
 }
 
 // Observe records one snapshot taken at now and returns the
@@ -81,6 +93,8 @@ func (t *ProgressTracker) Observe(now time.Time, p Progress) (rate float64, eta 
 	defer t.mu.Unlock()
 	if !t.started {
 		t.started = true
+		t.start = now
+		t.startBytes = p.BytesHave
 		t.last = now
 		t.lastBytes = p.BytesHave
 		if p.Complete() {
@@ -94,14 +108,21 @@ func (t *ProgressTracker) Observe(now time.Time, p Progress) (rate float64, eta 
 	case delta < 0:
 		// Bytes went backwards (a fresh wanted set reusing the
 		// tracker): re-baseline rather than report negative speed.
+		t.start = now
+		t.startBytes = p.BytesHave
 		t.last = now
 		t.lastBytes = p.BytesHave
 	case dt > 0:
-		inst := float64(delta) / dt.Seconds()
 		if !t.hasRate {
-			t.rate = inst
-			t.hasRate = true
+			// Still measuring: the first rate is the average
+			// since the baseline, reported only once the
+			// window is long enough to mean something.
+			if elapsed := now.Sub(t.start); elapsed >= minRateWindow {
+				t.rate = float64(p.BytesHave-t.startBytes) / elapsed.Seconds()
+				t.hasRate = true
+			}
 		} else {
+			inst := float64(delta) / dt.Seconds()
 			alpha := 1 - math.Exp(-dt.Seconds()/progressTau.Seconds())
 			t.rate += alpha * (inst - t.rate)
 		}
@@ -113,6 +134,14 @@ func (t *ProgressTracker) Observe(now time.Time, p Progress) (rate float64, eta 
 		// interval instead of being lost.
 	}
 	if p.Complete() {
+		if !t.hasRate {
+			// Finished inside the measuring window: the whole
+			// transfer's average is the honest final speed.
+			if elapsed := now.Sub(t.start); elapsed > 0 && p.BytesHave > t.startBytes {
+				t.rate = float64(p.BytesHave-t.startBytes) / elapsed.Seconds()
+				t.hasRate = true
+			}
+		}
 		return t.rate, 0, true
 	}
 	if !t.hasRate || t.rate <= 0 {

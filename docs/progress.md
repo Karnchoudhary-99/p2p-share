@@ -31,9 +31,11 @@ pieces. Two honesty rules:
 - **Resumed bytes are not speed.** The first snapshot only sets
   the baseline; pieces an interrupted download already held
   never inflate the rate or shrink the ETA.
-- **Unknown is shown as unknown.** Until a rate can be measured
-  (two snapshots separated in time with bytes between them) the
-  line shows `--/s ETA --`, never a fabricated zero. A complete
+- **Unknown is shown as unknown.** Pieces land in bursts, so
+  the gap between the first two snapshots says nothing about
+  speed; the first rate is the plain average over a half-second
+  measuring window, and until then the line shows
+  `--/s ETA --`, never a fabricated zero or a burst fantasy. A complete
   download always shows `ETA 0s`; a sub-second ETA on an
   incomplete one shows `<1s`.
 

@@ -1,6 +1,7 @@
 package swarm
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -316,5 +317,124 @@ func TestBanClosesCaughtPeersConnectionsOnly(t *testing.T) {
 	defer c.Close()
 	if err := readSome(t, c); !errors.Is(err, io.EOF) {
 		t.Fatalf("fresh connection from banned IP read err = %v, want EOF", err)
+	}
+}
+
+func TestCorruptPieceBansSenderDuringDownload(t *testing.T) {
+	data := fixtureData(512)
+	m, src := fixtureManifest(t, data, 64)
+	seeder := fixtureNode(t, m, src, nil)
+	leecher := fixtureNode(t, m, src, func(int) bool { return false })
+
+	corrupt := fakePeer(t, m, func(c *peer.Conn, index int) error {
+		return c.SendPiece(index, bytes.Repeat([]byte{0xee}, int(m.Pieces[index].Length)))
+	})
+	// The honest seeder is already connected when the ban lands
+	// (same loopback address, different peer ID), so the
+	// download still completes; the corrupt sender is banned.
+	mustDownload(t, leecher, corrupt, serve(t, seeder))
+	assembleAndCheck(t, leecher, data)
+	active, banned, _, _ := leecher.bans.snapshot(time.Now())
+	if active != 1 || banned != 1 {
+		t.Fatalf("bans active=%d imposed=%d, want 1/1", active, banned)
+	}
+	// A fresh dial to the banned address is refused before the
+	// handshake, even though the honest seeder shares it: that
+	// is the documented NAT collateral of an IP ban.
+	if err := leecher.Connect(context.Background(), corrupt); !errors.Is(err, ErrPeerBanned) {
+		t.Fatalf("Connect after ban err = %v, want ErrPeerBanned", err)
+	}
+}
+
+func TestCorruptUnsolicitedPieceBansSender(t *testing.T) {
+	data := fixtureData(256)
+	m, src := fixtureManifest(t, data, 64)
+	node := fixtureNode(t, m, src, nil)
+	addr := serve(t, node)
+
+	// A raw peer handshakes, then pushes a corrupt piece nobody
+	// asked for. acceptPiece must ban it, not just drop it.
+	raw, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := peer.RootHashFromHex(m.RootHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := peer.NewPeerID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := peer.ExchangeHandshake(raw, root, id, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SendPiece(0, bytes.Repeat([]byte{0xee}, int(m.Pieces[0].Length))); err != nil {
+		t.Fatal(err)
+	}
+	// The node drops the connection; reading eventually fails.
+	_ = raw.SetReadDeadline(time.Now().Add(5 * time.Second))
+	buf := make([]byte, 4096)
+	for {
+		if _, err := raw.Read(buf); err != nil {
+			break
+		}
+	}
+	raw.Close()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if active, _, _, _ := node.bans.snapshot(time.Now()); active == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("corrupt unsolicited piece did not ban the sender")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// And its next connection is refused before the handshake.
+	again, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again.Close()
+	if err := readSome(t, again); !errors.Is(err, io.EOF) {
+		t.Fatalf("banned reconnect read err = %v, want EOF", err)
+	}
+}
+
+func TestOutOfRangePieceDoesNotBan(t *testing.T) {
+	data := fixtureData(256)
+	m, src := fixtureManifest(t, data, 64)
+	node := fixtureNode(t, m, src, nil)
+	addr := serve(t, node)
+
+	raw, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	root, _ := peer.RootHashFromHex(m.RootHash)
+	id, _ := peer.NewPeerID()
+	c, err := peer.ExchangeHandshake(raw, root, id, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Index 99 does not exist in this manifest: a confused
+	// client, dropped but not banned.
+	if err := c.SendPiece(99, []byte("nope")); err != nil {
+		t.Fatal(err)
+	}
+	_ = raw.SetReadDeadline(time.Now().Add(5 * time.Second))
+	buf := make([]byte, 4096)
+	for {
+		if _, err := raw.Read(buf); err != nil {
+			break
+		}
+	}
+	// Give the node a moment to (not) record a ban.
+	time.Sleep(200 * time.Millisecond)
+	if active, banned, _, _ := node.bans.snapshot(time.Now()); active != 0 || banned != 0 {
+		t.Fatalf("out-of-range piece banned the sender: active=%d imposed=%d", active, banned)
 	}
 }

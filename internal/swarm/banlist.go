@@ -2,6 +2,7 @@ package swarm
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"sync"
@@ -282,4 +283,21 @@ func (n *Node) banCorruptPeer(from *peer.Conn) bool {
 		c.Close()
 	}
 	return true
+}
+
+// rejectCorruptPiece is the shared verdict for a whole piece
+// that failed verification: ban the sender and return the
+// error that drops its connection. An out-of-range index is
+// not banned — it proves a buggy or confused client, not
+// corrupt data for this manifest — but a wrong-length or
+// hash-mismatching piece for a real index is proof, and proof
+// bans.
+func (n *Node) rejectCorruptPiece(from *peer.Conn, index int) error {
+	if index < 0 || index >= len(n.m.Pieces) {
+		return fmt.Errorf("reject piece %d from %s: index out of range", index, from.RemoteAddr())
+	}
+	if n.banCorruptPeer(from) {
+		return fmt.Errorf("reject piece %d from %s: hash mismatch (peer banned)", index, from.RemoteAddr())
+	}
+	return fmt.Errorf("reject piece %d from %s: hash mismatch", index, from.RemoteAddr())
 }

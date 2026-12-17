@@ -940,7 +940,7 @@ func (n *Node) acceptPiece(ctx context.Context, from *peer.Conn, index int, data
 	// we do next — storing, announcing, and (via the request
 	// pipeline) asking for more.
 	if !n.m.VerifyPiece(index, data) {
-		return fmt.Errorf("reject piece %d from %s: hash mismatch", index, from.RemoteAddr())
+		return n.rejectCorruptPiece(from, index)
 	}
 	if err := n.waitDownload(ctx, len(data)); err != nil {
 		return err

@@ -288,6 +288,7 @@ func TestJSONOutputContract(t *testing.T) {
 		{"magnet", "-json", "-peer", "127.0.0.1:6881", man},
 		{"sign", "-json", "-key", key, man},
 		{"check", "-json", "-dir", filepath.Join(dir, "pieces"), man},
+		{"version", "-json"},
 	}
 	for _, args := range cases {
 		var out bytes.Buffer

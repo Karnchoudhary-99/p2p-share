@@ -5,7 +5,9 @@ portfolio program. Files are split into fixed-size pieces, every piece is
 SHA-256 verified against a manifest, and peers exchange pieces they are
 missing until each peer can reassemble and verify the whole file.
 
-> **Status:** in progress (started 2026-12-13). Standard library only.
+> **Status:** complete (2026-12-13 – 2026-12-18). Standard library only;
+> 402 test and fuzz functions, CI green, every feature below has a
+> runnable demo under `examples/` and a spec under `docs/` where noted.
 
 ## Roadmap
 
@@ -102,7 +104,7 @@ missing until each peer can reassemble and verify the whole file.
 - [x] Version command: `version` (also `-version`/`--version`)
       prints the release version, source commit and toolchain;
       `-json` like the other reporting commands
-- [ ] Self-review checklist + public flip
+- [x] Self-review checklist + public flip
 
 ## Design notes
 
